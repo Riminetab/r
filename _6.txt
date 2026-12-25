@@ -39,7 +39,7 @@ local CONFIG = {
 	Spacing = 10,
 
 	-- === 分割設定 ===
-	MaxTrianglesPerPart = 8000,
+	MaxTrianglesPerPart = 100000,
 	SortChunks = true,
 	MaxPartsPerMesh = 64,
 }
