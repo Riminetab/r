@@ -1,12 +1,10 @@
 --!nolint
 -- エグゼキューターに貼り付けて実行するタイプ（クライアント側）
--- GitHub 上の Roblox FileMesh（.mesh）を最大5個読み込んで配置する
--- EditableMesh の上限（60,000頂点 / 20,000三角形 / 属性60,000）を超えるメッシュは
--- 頂点統合＋複数 MeshPart への自動分割で読み込む
+-- GitHub 上の Roblox FileMesh（.mesh）を最大5個読み込んで、自分のキャラクターに適用する
 
 local CONFIG = {
-	-- 読み込む .mesh ファイル（最大5個）。raw URL / GitHub の blob URL / GitHub API の contents URL のどれでもOK
-	-- 要素は URL 文字列、または { Url = "...", Scale = 2 } の表でもOK
+	-- 読み込む .mesh ファイル（最大5個）。raw URL / GitHub の blob URL / contents API のどれでもOK
+	-- 要素は URL 文字列、または { Url = "...", Scale = 2, Part = "Left Arm" } の表でもOK
 	Urls = {
 		"https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/leftarm.mesh",
 		"https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/leftleg.mesh",
@@ -16,8 +14,16 @@ local CONFIG = {
 	},
 	MaxMeshes = 5,
 
+	-- ===== キャラクター適用 =====
+	ApplyToCharacter = true,
+	FitToPart = true,        -- 元パーツの Size に合わせてメッシュを伸縮
+	HideOriginal = true,     -- 元のパーツを透明にする
+	HideClothing = true,     -- Shirt / Pants も透明にして元の見た目を消す
+	KeepOnRespawn = false,   -- true ならリスポーン後も自動で再適用（接続が維持できる実行環境のみ）
+
+	-- 以下はワークスペースに配置するときの設定（適用先が見つからない場合のフォールバックにも使用）
 	Scale = 1,
-	Center = true,          -- 全体のバウンディングボックス中心を原点に合わせる
+	Center = true,
 	FlipZ = false,
 	FlipWinding = false,
 	FlipV = false,
@@ -25,25 +31,25 @@ local CONFIG = {
 	Anchored = true,
 	CanCollide = false,
 	Name = "GitHubMesh",    -- 実際の名前は GitHubMesh_1 ～ _5
-	RemoveOld = true,       -- 前回このスクリプトで置いたものを消してから置く
+	RemoveOld = true,
 
-	-- Position を nil にすると「自分のキャラの前 Distance スタッド」に並ぶ
 	Position = nil,
 	Distance = 12,
-	Layout = "row",         -- "row"（横一列） / "stack"（縦に並べる） / "circle"（円形）
+	Layout = "row",
 	Spacing = 10,
 
 	-- === 分割設定 ===
-	-- EditableMesh 1個の上限: 60,000 頂点 / 20,000 三角形。UV・法線などの属性も 60,000 まで。
-	-- AddTriangle が自動生成する属性も含めると 1三角形あたり最大 3 属性×2 なので 9,000 以下必須（既定 8,000）
 	MaxTrianglesPerPart = 8000,
-	SortChunks = true,      -- 分割前に三角形を空間順へ並べ替え（描画カリング用）
-	MaxPartsPerMesh = 64,   -- 安全弁
+	SortChunks = true,
+	MaxPartsPerMesh = 64,
 }
 
 local Players = game:GetService("Players")
 local AssetService = game:GetService("AssetService")
 local HttpService = game:GetService("HttpService")
+
+local ATTR_APPLIED = "GHMeshApplied"
+local ATTR_ORIG_T = "GHMeshOrigTransparency"
 
 local function toRawUrl(url)
 	local owner, repo, ref, path = url:match("^https://github%.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$")
@@ -77,7 +83,6 @@ end
 
 local function fetchBinary(url)
 	local body = httpGet(toRawUrl(url))
-	-- GitHub contents API の JSON（base64）にも対応
 	if string.sub(body, 1, 1) == "{" then
 		local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
 		if ok and type(decoded) == "table" then
@@ -135,7 +140,6 @@ local function parseFileMesh(raw)
 	local minor = tonumber(string.match(verStr, "%.(%d+)") or "") or 0
 	local dataStart = nl + 1
 
-	-- data.tris の要素: { {v=.., t=.., n=..}, {...}, {...} }（1始まり・インデックスは頂点配列）
 	local data = { v = {}, vn = {}, vt = {}, tris = {}, version = verStr }
 	local numVerts = 0
 	local numFaces = 0
@@ -238,9 +242,9 @@ local function parseFileMesh(raw)
 	end
 
 	if major == 2 then
-		r.u16() -- sizeof header
+		r.u16()
 		local stride = r.u8()
-		r.u8()  -- sizeof face
+		r.u8()
 		numVerts = r.u32()
 		numFaces = r.u32()
 		checkCounts()
@@ -248,9 +252,9 @@ local function parseFileMesh(raw)
 		readFaces(numFaces, numFaces)
 
 	elseif major == 3 then
-		r.u16() -- sizeof header
+		r.u16()
 		local stride = r.u8()
-		r.u8()  -- sizeof face
+		r.u8()
 		local lodSize = r.u16()
 		local numLod = r.u16()
 		numVerts = r.u32()
@@ -272,24 +276,24 @@ local function parseFileMesh(raw)
 		readFaces(numFaces, mainFaceCount)
 
 	elseif major == 4 or major == 5 then
-		r.u16() -- sizeof header
-		r.u16() -- lodType
+		r.u16()
+		r.u16()
 		numVerts = r.u32()
 		numFaces = r.u32()
 		local numLod = r.u16()
 		local numBones = r.u16()
-		r.u32() -- sizeof boneNames
-		r.u16() -- numSubsets
-		r.u8()  -- numHighQualityLODs
-		r.u8()  -- padding
+		r.u32()
+		r.u16()
+		r.u8()
+		r.u8()
 		if major == 5 then
-			r.u32() -- facsDataFormat
-			r.u32() -- facsDataSize
+			r.u32()
+			r.u32()
 		end
 		checkCounts()
 		readVerts(numVerts, 40)
 		if numBones > 0 then
-			r.pos = r.pos + numVerts * 8 -- スキニングデータを読み飛ばし
+			r.pos = r.pos + numVerts * 8
 		end
 
 		local mainFaceCount = numFaces
@@ -305,7 +309,6 @@ local function parseFileMesh(raw)
 		readFaces(numFaces, mainFaceCount)
 
 	elseif major == 6 or major == 7 then
-		-- チャンク形式: [chunkName 8byte][version u32][size u32][payload...]
 		local gotCore = false
 		local lodOffsets = nil
 		while r.pos + 15 <= #raw do
@@ -328,8 +331,8 @@ local function parseFileMesh(raw)
 				gotCore = true
 			elseif string.sub(kind, 1, 4) == "LODS" then
 				r.pos = payload
-				r.u16() -- lodType
-				r.u8()  -- numHighQualityLODs
+				r.u16()
+				r.u8()
 				local numLod = r.u32()
 				lodOffsets = {}
 				for i = 1, numLod do
@@ -370,11 +373,10 @@ local function quantKey(a, b, c)
 	return string.format("%.4f|%.4f", a, b)
 end
 
--- center を引いた座標で、指定した面リストだけの EditableMesh を作る
 local function buildChunkMesh(data, positions, faceList, flipZ, center)
 	local ok, mesh = pcall(function() return AssetService:CreateEditableMesh() end)
 	if not ok or not mesh then
-		error("EditableMesh を作れません（この体験で Mesh/Image API が有効でない可能性があります）: " .. tostring(mesh))
+		error("EditableMesh を作れません: " .. tostring(mesh))
 	end
 
 	local faceTris = data.tris
@@ -477,8 +479,9 @@ local function makeMeshPart(mesh)
 	error("MeshPart を作成できませんでした: " .. tostring(res) .. " / " .. tostring(res2))
 end
 
--- 1つの .mesh データを 1個以上の MeshPart として配置する
-local function buildMeshParts(data, scale, name, placeCFrame)
+-- 1つの .mesh データを 1個以上の MeshPart にする
+-- attachTo が指定されていれば、そのパーツに溶接して子にする。nil なら placeCFrame でワークスペースに配置
+local function buildMeshParts(data, scale, name, placeCFrame, attachTo)
 	local flipZ = CONFIG.FlipZ and -1 or 1
 
 	-- 1) スケール/反転を適用し、全体の中心を原点へ
@@ -496,14 +499,30 @@ local function buildMeshParts(data, scale, name, placeCFrame)
 		for i = 1, #positions do
 			positions[i] = positions[i] - c
 		end
+		minV = minV - c
+		maxV = maxV - c
+	end
+
+	-- 2) 元パーツのサイズに合わせて伸縮（キャラクター適用時）
+	if attachTo and CONFIG.FitToPart then
+		local size = maxV - minV
+		local tsz = attachTo.Size
+		local fx = tsz.X / math.max(size.X, 1e-4)
+		local fy = tsz.Y / math.max(size.Y, 1e-4)
+		local fz = tsz.Z / math.max(size.Z, 1e-4)
+		for i = 1, #positions do
+			local p = positions[i]
+			positions[i] = Vector3.new(p.X * fx, p.Y * fy, p.Z * fz)
+		end
+		minV = Vector3.new(minV.X * fx, minV.Y * fy, minV.Z * fz)
+		maxV = Vector3.new(maxV.X * fx, maxV.Y * fy, maxV.Z * fz)
 	end
 
 	local tris = data.tris
 	local triCount = #tris
-	-- 1パートの上限: あなたの環境で確認された 20,000 三角形 / 60,000 属性 に余裕を持たせ 9,000 で頭打ち
 	local chunkSize = math.clamp(CONFIG.MaxTrianglesPerPart or 8000, 500, 9000)
 
-	-- 2) 分割が必要なときは空間順（最長軸方向）に並べ替え
+	-- 分割が必要なときは空間順（最長軸方向）に並べ替え
 	local faceOrder = nil
 	if CONFIG.SortChunks ~= false and triCount > chunkSize then
 		local size = maxV - minV
@@ -536,7 +555,7 @@ local function buildMeshParts(data, scale, name, placeCFrame)
 	end
 
 	local model = nil
-	local placedParts = 0
+	local created = {}
 
 	for pi = 1, partCount do
 		local first = (pi - 1) * chunkSize + 1
@@ -558,29 +577,45 @@ local function buildMeshParts(data, scale, name, placeCFrame)
 			end
 		end
 		local cc = (cmin + cmax) / 2
+		local csize = cmax - cmin
 
 		local mesh, nv, nu, nn, nf = buildChunkMesh(data, positions, faceList, flipZ, cc)
 		local part = makeMeshPart(mesh)
 		pcall(function() mesh:Destroy() end)
 
 		part.Name = (partCount > 1) and (string.format("%s_part%d", name, pi)) or name
-		part.Anchored = CONFIG.Anchored
-		part.CanCollide = CONFIG.CanCollide
+		part.Size = Vector3.new(math.max(csize.X, 0.001), math.max(csize.Y, 0.001), math.max(csize.Z, 0.001))
 		part.CanQuery = false
 		part.CanTouch = false
-		part.CFrame = placeCFrame * CFrame.new(cc)
 
-		if partCount > 1 then
-			if not model then
-				model = Instance.new("Model")
-				model.Name = name
-			end
-			part.Parent = model
+		if attachTo then
+			part.Anchored = false
+			part.Massless = true
+			part.CanCollide = false
+			part.CFrame = attachTo.CFrame * CFrame.new(cc)
+			part:SetAttribute(ATTR_APPLIED, true)
+			part.Parent = attachTo
+			local weld = Instance.new("WeldConstraint")
+			weld.Name = "GHMeshWeld"
+			weld.Part0 = attachTo
+			weld.Part1 = part
+			weld.Parent = part
+			created[#created + 1] = part
 		else
-			part.Parent = workspace
+			part.Anchored = CONFIG.Anchored
+			part.CanCollide = CONFIG.CanCollide
+			part.CFrame = placeCFrame * CFrame.new(cc)
+			if partCount > 1 then
+				if not model then
+					model = Instance.new("Model")
+					model.Name = name
+				end
+				part.Parent = model
+			else
+				part.Parent = workspace
+			end
 		end
 
-		placedParts = placedParts + 1
 		print(string.format("[GitHubMesh]   %s %d/%d verts=%d uvs=%d normals=%d faces=%d Size=%s",
 			part.Name, pi, partCount, nv, nu, nn, nf, tostring(part.Size)))
 	end
@@ -590,14 +625,84 @@ local function buildMeshParts(data, scale, name, placeCFrame)
 		model.Parent = workspace
 	end
 
-	return placedParts, partCount
+	return partCount, created
+end
+
+-- ===== キャラクター適用ヘルパー =====
+
+local function restoreCharacter(char)
+	if not char then return end
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:GetAttribute(ATTR_APPLIED) then
+			d:Destroy()
+		end
+	end
+	for _, d in ipairs(char:GetDescendants()) do
+		local orig = d:GetAttribute(ATTR_ORIG_T)
+		if orig ~= nil then
+			if d:IsA("BasePart") then
+				d.Transparency = orig
+			elseif d:IsA("Clothing") then
+				d.Transparency = orig
+			end
+			d:SetAttribute(ATTR_ORIG_T, nil)
+		end
+	end
+end
+
+local function hideOriginalPart(part)
+	if part:GetAttribute(ATTR_ORIG_T) == nil then
+		part:SetAttribute(ATTR_ORIG_T, part.Transparency)
+	end
+	part.Transparency = 1
+end
+
+local function hideClothing(char)
+	if not char then return end
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("Clothing") then
+			if d:GetAttribute(ATTR_ORIG_T) == nil then
+				d:SetAttribute(ATTR_ORIG_T, d.Transparency)
+			end
+			d.Transparency = 1
+		end
+	end
+end
+
+local function guessPartName(url)
+	local fname = string.match(url, "([^/]+)$") or url
+	local key = string.lower(fname)
+	key = string.gsub(key, "%.%w+$", "")
+	key = string.gsub(key, "[^%w]", "")
+	if string.find(key, "head", 1, true) then
+		return "Head"
+	end
+	local side = nil
+	if string.find(key, "left", 1, true) then
+		side = "Left"
+	elseif string.find(key, "right", 1, true) then
+		side = "Right"
+	end
+	if string.find(key, "arm", 1, true) then
+		if side then return side .. " Arm" end
+		return nil
+	end
+	if string.find(key, "leg", 1, true) then
+		if side then return side .. " Leg" end
+		return nil
+	end
+	if string.find(key, "torso", 1, true) or string.find(key, "trunk", 1, true) or string.find(key, "body", 1, true) then
+		return "Torso"
+	end
+	return nil
 end
 
 local function resolveBaseCFrame()
 	if CONFIG.Position then
 		return CFrame.new(CONFIG.Position)
 	end
-	local char = Players.LocalPlayer and Players.LocalPlayer.Character
+	local plr = Players.LocalPlayer
+	local char = plr and plr.Character
 	local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head"))
 	if root then
 		return root.CFrame * CFrame.new(0, 2, -CONFIG.Distance)
@@ -615,9 +720,20 @@ local function layoutOffset(index, total)
 		local angle = (index - 1) / total * math.pi * 2
 		return CFrame.new(math.sin(angle) * radius, 0, math.cos(angle) * radius)
 	end
-	-- "row"（横一列・中央揃え）
 	local x = (index - (total + 1) / 2) * CONFIG.Spacing
 	return CFrame.new(x, 0, 0)
+end
+
+local function waitForCharacter()
+	local plr = Players.LocalPlayer
+	if not plr then return nil end
+	local char = plr.Character
+	for _ = 1, 50 do
+		if char and char.Parent then return char end
+		char = plr.Character
+		task.wait(0.1)
+	end
+	return char
 end
 
 local function main()
@@ -625,7 +741,11 @@ local function main()
 	local entries = {}
 	for _, item in ipairs(CONFIG.Urls or {}) do
 		if type(item) == "table" then
-			entries[#entries + 1] = { Url = item.Url or item[1], Scale = item.Scale }
+			entries[#entries + 1] = {
+				Url = item.Url or item[1],
+				Scale = item.Scale,
+				Part = item.Part or item.Target,
+			}
 		elseif type(item) == "string" and item ~= "" then
 			entries[#entries + 1] = { Url = item }
 		end
@@ -637,6 +757,7 @@ local function main()
 		error("CONFIG.Urls に .mesh の URL を 1 つ以上入れてください")
 	end
 
+	-- ワークスペースの前回分を削除
 	if CONFIG.RemoveOld then
 		local esc = string.gsub(CONFIG.Name, "([^%w])", "%%%1")
 		local pattern = "^" .. esc .. "_%d+$"
@@ -647,9 +768,22 @@ local function main()
 		end
 	end
 
+	local char = waitForCharacter()
+	if CONFIG.ApplyToCharacter then
+		if not char then
+			warn("[GitHubMesh] キャラクターが見つかりません。ワークスペースに配置します")
+		else
+			restoreCharacter(char) -- 前回適用分の削除と透明化の復元
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum and hum.RigType == Enum.HumanoidRigType.R15 then
+				warn("[GitHubMesh] キャラクターは R15 です。R6 パーツ名（Left Arm 等）は無いため、Urls の各要素を { Url = \"...\", Part = \"LeftUpperArm\" } のように指定してください")
+			end
+		end
+	end
+
 	local baseCFrame = resolveBaseCFrame()
-	local placed = 0
-	local totalParts = 0
+	local placedFiles, totalParts = 0, 0
+	local anyApplied = false
 
 	for i, item in ipairs(entries) do
 		local okOne, err = pcall(function()
@@ -659,21 +793,64 @@ local function main()
 			print(string.format("[GitHubMesh] %d/%d version=%s v=%d faces=%d",
 				i, #entries, data.version, #data.v, #data.tris))
 
-			local placeCFrame = baseCFrame * layoutOffset(i, #entries)
-			local parts = buildMeshParts(data, item.Scale or CONFIG.Scale, CONFIG.Name .. "_" .. i, placeCFrame)
-			placed = placed + 1
-			totalParts = totalParts + parts
-			print(string.format("[GitHubMesh] %d/%d 完了 %s（%d パート）", i, #entries, CONFIG.Name .. "_" .. i, parts))
+			local name = CONFIG.Name .. "_" .. i
+			local targetName = item.Part or guessPartName(item.Url)
+			local targetPart = nil
+			if CONFIG.ApplyToCharacter and char and targetName then
+				targetPart = char:FindFirstChild(targetName, true) or char:FindFirstChild(targetName)
+				if targetPart and not targetPart:IsA("BasePart") then
+					targetPart = nil
+				end
+			end
+
+			if CONFIG.ApplyToCharacter and targetPart then
+				local parts = buildMeshParts(data, item.Scale or CONFIG.Scale, name, nil, targetPart)
+				if CONFIG.HideOriginal ~= false then
+					hideOriginalPart(targetPart)
+				end
+				anyApplied = true
+				placedFiles = placedFiles + 1
+				totalParts = totalParts + parts
+				print(string.format("[GitHubMesh] %d/%d 適用完了 %s → %s（%d パート）",
+					i, #entries, name, targetPart.Name, parts))
+			else
+				if CONFIG.ApplyToCharacter then
+					warn(string.format("[GitHubMesh] %d/%d 適用先パーツ「%s」が見つからないためワークスペースに配置します（R15 なら Part = \"パーツ名\" を指定）",
+						i, #entries, tostring(targetName)))
+				end
+				local placeCFrame = baseCFrame * layoutOffset(i, #entries)
+				local parts = buildMeshParts(data, item.Scale or CONFIG.Scale, name, placeCFrame, nil)
+				placedFiles = placedFiles + 1
+				totalParts = totalParts + parts
+				print(string.format("[GitHubMesh] %d/%d 配置完了 %s（%d パート）", i, #entries, name, parts))
+			end
 		end)
 		if not okOne then
 			warn(string.format("[GitHubMesh] %d/%d 失敗（%s）: %s", i, #entries, tostring(item.Url), tostring(err)))
 		end
 	end
 
-	print(string.format("[GitHubMesh] 完了: %d/%d ファイル、合計 %d パートを配置しました", placed, #entries, totalParts))
+	if anyApplied and CONFIG.HideClothing ~= false then
+		hideClothing(char)
+	end
+
+	print(string.format("[GitHubMesh] 完了: %d/%d ファイル、合計 %d パート（%s）",
+		placedFiles, #entries, totalParts,
+		anyApplied and "キャラクターに適用済み" or "ワークスペースに配置"))
 end
 
 local ok, err = pcall(main)
 if not ok then
 	warn("[GitHubMesh] 失敗: " .. tostring(err))
+end
+
+-- リスポーン後に自動で再適用（任意）
+if CONFIG.KeepOnRespawn and Players.LocalPlayer then
+	Players.LocalPlayer.CharacterAdded:Connect(function()
+		task.wait(1)
+		local ok2, err2 = pcall(main)
+		if not ok2 then
+			warn("[GitHubMesh] 再適用失敗: " .. tostring(err2))
+		end
+	end)
 end
