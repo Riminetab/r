@@ -1,6 +1,8 @@
 --!nolint
 -- エグゼキューターに貼り付けて実行するタイプ（クライアント側）
 -- GitHub 上の Roblox FileMesh（.mesh）を最大5個読み込んで配置する
+-- EditableMesh の上限（60,000頂点 / 20,000三角形 / 属性60,000）を超えるメッシュは
+-- 頂点統合＋複数 MeshPart への自動分割で読み込む
 
 local CONFIG = {
 	-- 読み込む .mesh ファイル（最大5個）。raw URL / GitHub の blob URL / GitHub API の contents URL のどれでもOK
@@ -15,10 +17,10 @@ local CONFIG = {
 	MaxMeshes = 5,
 
 	Scale = 1,
-	Center = true,          -- バウンディングボックス中心を原点に合わせる
-	FlipZ = false,          -- .mesh は Roblox と同じ座標系なので通常 false
-	FlipWinding = false,    -- 面が裏返って見えるなら true
-	FlipV = false,          -- テクスチャが上下逆になるなら true
+	Center = true,          -- 全体のバウンディングボックス中心を原点に合わせる
+	FlipZ = false,
+	FlipWinding = false,
+	FlipV = false,
 
 	Anchored = true,
 	CanCollide = false,
@@ -26,10 +28,17 @@ local CONFIG = {
 	RemoveOld = true,       -- 前回このスクリプトで置いたものを消してから置く
 
 	-- Position を nil にすると「自分のキャラの前 Distance スタッド」に並ぶ
-	Position = nil,         -- 例: Vector3.new(0, 5, 0)
+	Position = nil,
 	Distance = 12,
 	Layout = "row",         -- "row"（横一列） / "stack"（縦に並べる） / "circle"（円形）
-	Spacing = 10,           -- メッシュ同士の間隔
+	Spacing = 10,
+
+	-- === 分割設定 ===
+	-- EditableMesh 1個の上限: 60,000 頂点 / 20,000 三角形。UV・法線などの属性も 60,000 まで。
+	-- AddTriangle が自動生成する属性も含めると 1三角形あたり最大 3 属性×2 なので 9,000 以下必須（既定 8,000）
+	MaxTrianglesPerPart = 8000,
+	SortChunks = true,      -- 分割前に三角形を空間順へ並べ替え（描画カリング用）
+	MaxPartsPerMesh = 64,   -- 安全弁
 }
 
 local Players = game:GetService("Players")
@@ -131,7 +140,7 @@ local function parseFileMesh(raw)
 	local numVerts = 0
 	local numFaces = 0
 
-	-- version 1.00 / 1.01（テキスト形式）
+	-- version 1.00 / 1.01（テキスト形式・インデックス無し）
 	if major == 1 then
 		local body = string.gsub(string.sub(raw, dataStart), "\r", "")
 		local fl = string.find(body, "\n", 1, true)
@@ -349,83 +358,95 @@ local function parseFileMesh(raw)
 	return data
 end
 
--- ===== EditableMesh 化 =====
+-- ===== EditableMesh 化（重複統合＋分割対応） =====
 
-local function buildEditableMesh(data, scale)
+local function quantKey(a, b, c)
+	if a == 0 then a = 0 end
+	if b == 0 then b = 0 end
+	if c ~= nil and c == 0 then c = 0 end
+	if c ~= nil then
+		return string.format("%.4f|%.4f|%.4f", a, b, c)
+	end
+	return string.format("%.4f|%.4f", a, b)
+end
+
+-- center を引いた座標で、指定した面リストだけの EditableMesh を作る
+local function buildChunkMesh(data, positions, faceList, flipZ, center)
 	local ok, mesh = pcall(function() return AssetService:CreateEditableMesh() end)
 	if not ok or not mesh then
 		error("EditableMesh を作れません（この体験で Mesh/Image API が有効でない可能性があります）: " .. tostring(mesh))
 	end
 
-	local flipZ = CONFIG.FlipZ and -1 or 1
-	local minV = Vector3.new(math.huge, math.huge, math.huge)
-	local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
-	local positions = table.create(#data.v)
-	for i, p in ipairs(data.v) do
-		local pos = Vector3.new(p[1], p[2], p[3] * flipZ) * scale
-		positions[i] = pos
-		minV = minV:Min(pos)
-		maxV = maxV:Max(pos)
-	end
-	local center = CONFIG.Center and (minV + maxV) / 2 or Vector3.zero
+	local faceTris = data.tris
+	local vertIds = {}
+	local uvIds = {}
+	local normalIds = {}
+	local nVert, nUv, nNormal, nFace = 0, 0, 0, 0
 
-	local vertexIds = table.create(#positions)
-	for i, pos in ipairs(positions) do
-		vertexIds[i] = mesh:AddVertex(pos - center)
-	end
-
-	local normalIds, uvIds = {}, {}
-	local function getNormalId(i)
-		local id = normalIds[i]
-		if id ~= nil then
-			if id == false then return nil end
-			return id
+	local function getVert(vi)
+		local p = positions[vi]
+		local key = quantKey(p.X, p.Y, p.Z)
+		local id = vertIds[key]
+		if not id then
+			id = mesh:AddVertex(p - center)
+			vertIds[key] = id
+			nVert = nVert + 1
 		end
-		local n = data.vn[i]
-		if not n then
-			normalIds[i] = false
-			return nil
-		end
-		local vec = Vector3.new(n[1], n[2], n[3] * flipZ)
-		if vec.Magnitude < 1e-6 then
-			normalIds[i] = false
-			return nil
-		end
-		id = mesh:AddNormal(vec.Unit)
-		normalIds[i] = id
 		return id
 	end
-	local function getUvId(i)
-		local id = uvIds[i]
-		if id ~= nil then return id end
-		local t = data.vt[i] or { 0, 0 }
+
+	local function getUV(vi)
+		local t = data.vt[vi]
+		if not t then return nil end
 		local v = CONFIG.FlipV and (1 - t[2]) or t[2]
-		id = mesh:AddUV(Vector2.new(t[1], v))
-		uvIds[i] = id
+		local key = quantKey(t[1], v)
+		local id = uvIds[key]
+		if not id then
+			id = mesh:AddUV(Vector2.new(t[1], v))
+			uvIds[key] = id
+			nUv = nUv + 1
+		end
 		return id
 	end
 
-	for _, tri in ipairs(data.tris) do
+	local function getNormal(vi)
+		local n = data.vn[vi]
+		if not n then return nil end
+		local vec = Vector3.new(n[1], n[2], n[3] * flipZ)
+		if vec.Magnitude < 1e-6 then return nil end
+		vec = vec.Unit
+		local key = quantKey(vec.X, vec.Y, vec.Z)
+		local id = normalIds[key]
+		if not id then
+			id = mesh:AddNormal(vec)
+			normalIds[key] = id
+			nNormal = nNormal + 1
+		end
+		return id
+	end
+
+	for _, fi in ipairs(faceList) do
+		local tri = faceTris[fi]
 		local c1, c2, c3 = tri[1], tri[2], tri[3]
 		if CONFIG.FlipWinding then
 			c2, c3 = c3, c2
 		end
-		local v1, v2, v3 = vertexIds[c1.v], vertexIds[c2.v], vertexIds[c3.v]
-		if v1 and v2 and v3 then
+		local v1, v2, v3 = getVert(c1.v), getVert(c2.v), getVert(c3.v)
+		if v1 ~= v2 and v2 ~= v3 and v1 ~= v3 then
 			local fid = mesh:AddTriangle(v1, v2, v3)
-			if c1.t and c2.t and c3.t then
-				mesh:SetFaceUVs(fid, { getUvId(c1.t), getUvId(c2.t), getUvId(c3.t) })
+			nFace = nFace + 1
+			local u1, u2, u3 = getUV(c1.t), getUV(c2.t), getUV(c3.t)
+			if u1 and u2 and u3 then
+				mesh:SetFaceUVs(fid, { u1, u2, u3 })
 			end
-			if c1.n and c2.n and c3.n then
-				local n1, n2, n3 = getNormalId(c1.n), getNormalId(c2.n), getNormalId(c3.n)
-				if n1 and n2 and n3 then
-					mesh:SetFaceNormals(fid, { n1, n2, n3 })
-				end
+			local n1, n2, n3 = getNormal(c1.n), getNormal(c2.n), getNormal(c3.n)
+			if n1 and n2 and n3 then
+				mesh:SetFaceNormals(fid, { n1, n2, n3 })
 			end
 		end
 	end
 
-	return mesh
+	return mesh, nVert, nUv, nNormal, nFace
 end
 
 local function makeMeshPart(mesh)
@@ -454,6 +475,122 @@ local function makeMeshPart(mesh)
 	end
 
 	error("MeshPart を作成できませんでした: " .. tostring(res) .. " / " .. tostring(res2))
+end
+
+-- 1つの .mesh データを 1個以上の MeshPart として配置する
+local function buildMeshParts(data, scale, name, placeCFrame)
+	local flipZ = CONFIG.FlipZ and -1 or 1
+
+	-- 1) スケール/反転を適用し、全体の中心を原点へ
+	local positions = table.create(#data.v)
+	local minV = Vector3.new(math.huge, math.huge, math.huge)
+	local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
+	for i, p in ipairs(data.v) do
+		local pos = Vector3.new(p[1], p[2], p[3] * flipZ) * scale
+		positions[i] = pos
+		minV = minV:Min(pos)
+		maxV = maxV:Max(pos)
+	end
+	if CONFIG.Center then
+		local c = (minV + maxV) / 2
+		for i = 1, #positions do
+			positions[i] = positions[i] - c
+		end
+	end
+
+	local tris = data.tris
+	local triCount = #tris
+	-- 1パートの上限: あなたの環境で確認された 20,000 三角形 / 60,000 属性 に余裕を持たせ 9,000 で頭打ち
+	local chunkSize = math.clamp(CONFIG.MaxTrianglesPerPart or 8000, 500, 9000)
+
+	-- 2) 分割が必要なときは空間順（最長軸方向）に並べ替え
+	local faceOrder = nil
+	if CONFIG.SortChunks ~= false and triCount > chunkSize then
+		local size = maxV - minV
+		local axis = 1
+		if size.Y >= size.X and size.Y >= size.Z then
+			axis = 2
+		elseif size.Z >= size.X and size.Z >= size.Y then
+			axis = 3
+		end
+		local keys = table.create(triCount)
+		for f = 1, triCount do
+			local tri = tris[f]
+			local a, b, c = positions[tri[1].v], positions[tri[2].v], positions[tri[3].v]
+			local cen = (a + b + c) / 3
+			local k = (axis == 1 and cen.X) or (axis == 2 and cen.Y) or cen.Z
+			keys[f] = { f = f, k = k }
+		end
+		table.sort(keys, function(x, y) return x.k < y.k end)
+		faceOrder = table.create(triCount)
+		for i = 1, triCount do
+			faceOrder[i] = keys[i].f
+		end
+	end
+
+	local partCount = math.max(1, math.ceil(triCount / chunkSize))
+	local maxParts = CONFIG.MaxPartsPerMesh or 64
+	if partCount > maxParts then
+		partCount = maxParts
+		chunkSize = math.ceil(triCount / partCount)
+	end
+
+	local model = nil
+	local placedParts = 0
+
+	for pi = 1, partCount do
+		local first = (pi - 1) * chunkSize + 1
+		local last = math.min(pi * chunkSize, triCount)
+		local faceList = table.create(last - first + 1)
+		for k = first, last do
+			faceList[#faceList + 1] = faceOrder and faceOrder[k] or k
+		end
+
+		-- このチャンクのバウンディングボックス中心
+		local cmin = Vector3.new(math.huge, math.huge, math.huge)
+		local cmax = Vector3.new(-math.huge, -math.huge, -math.huge)
+		for _, fi in ipairs(faceList) do
+			local tri = tris[fi]
+			for ci = 1, 3 do
+				local p = positions[tri[ci].v]
+				cmin = cmin:Min(p)
+				cmax = cmax:Max(p)
+			end
+		end
+		local cc = (cmin + cmax) / 2
+
+		local mesh, nv, nu, nn, nf = buildChunkMesh(data, positions, faceList, flipZ, cc)
+		local part = makeMeshPart(mesh)
+		pcall(function() mesh:Destroy() end)
+
+		part.Name = (partCount > 1) and (string.format("%s_part%d", name, pi)) or name
+		part.Anchored = CONFIG.Anchored
+		part.CanCollide = CONFIG.CanCollide
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CFrame = placeCFrame * CFrame.new(cc)
+
+		if partCount > 1 then
+			if not model then
+				model = Instance.new("Model")
+				model.Name = name
+			end
+			part.Parent = model
+		else
+			part.Parent = workspace
+		end
+
+		placedParts = placedParts + 1
+		print(string.format("[GitHubMesh]   %s %d/%d verts=%d uvs=%d normals=%d faces=%d Size=%s",
+			part.Name, pi, partCount, nv, nu, nn, nf, tostring(part.Size)))
+	end
+
+	if model then
+		model.WorldPivot = placeCFrame
+		model.Parent = workspace
+	end
+
+	return placedParts, partCount
 end
 
 local function resolveBaseCFrame()
@@ -512,33 +649,28 @@ local function main()
 
 	local baseCFrame = resolveBaseCFrame()
 	local placed = 0
+	local totalParts = 0
 
 	for i, item in ipairs(entries) do
 		local okOne, err = pcall(function()
 			print(string.format("[GitHubMesh] %d/%d ダウンロード中: %s", i, #entries, item.Url))
 			local raw = fetchBinary(item.Url)
 			local data = parseFileMesh(raw)
-			print(string.format("[GitHubMesh] %d/%d version=%s v=%d faces=%d (main=%d)",
-				i, #entries, data.version, #data.v, #data.tris + 0, data.mainFaces))
+			print(string.format("[GitHubMesh] %d/%d version=%s v=%d faces=%d",
+				i, #entries, data.version, #data.v, #data.tris))
 
-			local mesh = buildEditableMesh(data, item.Scale or CONFIG.Scale)
-			local part = makeMeshPart(mesh)
-			part.Name = CONFIG.Name .. "_" .. i
-			part.Anchored = CONFIG.Anchored
-			part.CanCollide = CONFIG.CanCollide
-			part.CanQuery = false
-			part.CanTouch = false
-			part.CFrame = baseCFrame * layoutOffset(i, #entries)
-			part.Parent = workspace
+			local placeCFrame = baseCFrame * layoutOffset(i, #entries)
+			local parts = buildMeshParts(data, item.Scale or CONFIG.Scale, CONFIG.Name .. "_" .. i, placeCFrame)
 			placed = placed + 1
-			print(string.format("[GitHubMesh] %d/%d 完了 %s Size=%s", i, #entries, part.Name, tostring(part.Size)))
+			totalParts = totalParts + parts
+			print(string.format("[GitHubMesh] %d/%d 完了 %s（%d パート）", i, #entries, CONFIG.Name .. "_" .. i, parts))
 		end)
 		if not okOne then
 			warn(string.format("[GitHubMesh] %d/%d 失敗（%s）: %s", i, #entries, tostring(item.Url), tostring(err)))
 		end
 	end
 
-	print(string.format("[GitHubMesh] 完了: %d/%d 個を配置しました", placed, #entries))
+	print(string.format("[GitHubMesh] 完了: %d/%d ファイル、合計 %d パートを配置しました", placed, #entries, totalParts))
 end
 
 local ok, err = pcall(main)
