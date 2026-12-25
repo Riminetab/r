@@ -41,7 +41,7 @@ local CONFIG = {
 	-- === 分割設定 ===
 	MaxTrianglesPerPart = 100000,
 	SortChunks = true,
-	MaxPartsPerMesh = 64,
+	MaxPartsPerMesh = 100000,
 }
 
 local Players = game:GetService("Players")
