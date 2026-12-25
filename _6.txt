@@ -1,7 +1,6 @@
 --!nolint
--- エグゼキューターに貼り付けて実行するタイプ（クライアント側）
--- GitHub 上の Roblox FileMesh（.mesh）を最大5個読み込んで、自分のキャラクターに適用する
--- R6 / R15 両対応・形を保つ FitMode 付き
+-- Roblox FileMesh (.mesh) を最大5個読み込んで、自分のキャラクターに「1体の体」として適用する
+-- 5個が共有座標系で書き出されている場合、元の位置関係（画像の形）を保ったまま体に重ねる
 
 local CONFIG = {
 	Urls = {
@@ -13,29 +12,37 @@ local CONFIG = {
 	},
 	MaxMeshes = 5,
 
-	-- ===== キャラクター適用 =====
+	-- ===== 配置方式 =====
+	-- "shared" : 5個を「同じ座標系の1体の体」として扱い、位置関係そのまま（今回の画像の形）
+	-- "perpart": 1個ずつ対応する体パーツの中心に置く（各.meshがパーツごとのローカル座標の場合）
+	-- "auto"   : 判定して自動選択
+	AssemblyMode = "auto",
+
+	-- ===== キャラクターへの適用 =====
 	ApplyToCharacter = true,
+	FitToCharacter = true,   -- 体の高さ（Headを除く）に縦横比を保って等倍で合わせる
+	Scale = 1,               -- 追加の微調整倍率（等倍）
+	Offset = Vector3.new(0, 0, 0),   -- スタッド単位のずれ補正
+	Rotation = Vector3.new(0, 0, 0), -- 度。向きが違うときは Y=180 など
 
-	-- 形の合わせ方
-	--   "none"    : 一切伸縮しない（.mesh の形・寸法そのまま。中心だけパーツに合わせる）
-	--   "uniform" : 縦横比を保ったまま拡大縮小してパーツに合わせる（形は崩れない）
-	--   "stretch" : パーツの X/Y/Z 寸法に合わせて別々に伸縮（縦横比が変わる・以前の既定）
-	FitMode = "none",
-	FitAxis = "auto",               -- "uniform" のときの基準軸: "auto" / "X" / "Y" / "Z"
-	Rotation = Vector3.new(0, 0, 0), -- メッシュを回転（度）してから配置
-
-	HideOriginal = true,     -- 元パーツを透明にする
-	HideClothing = true,     -- Shirt / Pants も透明にする
+	HideOriginal = true,     -- 元の体パーツ（Head以外）を透明に
+	HideClothing = true,     -- Shirt / Pants も透明に
 	KeepOnRespawn = false,   -- true ならリスポーン後も自動再適用
 
 	-- ===== メッシュ設定 =====
-	Scale = 1,
-	Center = true,
 	FlipZ = false,
 	FlipWinding = false,
 	FlipV = false,
+	Material = Enum.Material.SmoothPlastic,
+	Color = Color3.fromRGB(255, 255, 255),
+	Texture = nil,           -- 例: "rbxassetid://1234567890"
 
-	-- ===== ワークスペース配置（適用先が見つからない場合） =====
+	-- ===== 分割設定 =====
+	MaxTrianglesPerPart = 8000,
+	SortChunks = true,
+	MaxPartsPerMesh = 64,
+
+	-- ===== 適用先が見つからない場合のワークスペース配置 =====
 	Anchored = true,
 	CanCollide = false,
 	Name = "GitHubMesh",
@@ -43,12 +50,7 @@ local CONFIG = {
 	Position = nil,
 	Distance = 12,
 	Layout = "row",
-	Spacing = 10,
-
-	-- ===== 分割設定 =====
-	MaxTrianglesPerPart = 8000,
-	SortChunks = true,
-	MaxPartsPerMesh = 64,
+	Spacing = 6,
 }
 
 local Players = game:GetService("Players")
@@ -389,17 +391,7 @@ local function quantKey(a, b, c)
 	return string.format("%.4f|%.4f", a, b)
 end
 
-local function rotVec(v, deg)
-	if not deg then return v end
-	local rx, ry, rz = deg.X or 0, deg.Y or 0, deg.Z or 0
-	if rx == 0 and ry == 0 and rz == 0 then
-		return v
-	end
-	local cf = CFrame.Angles(math.rad(rx), math.rad(ry), math.rad(rz))
-	return cf * v
-end
-
-local function buildChunkMesh(data, positions, faceList, flipZ, center, rotate)
+local function buildChunkMesh(data, positions, faceList, center, flipZ, rotCF)
 	local ok, mesh = pcall(function() return AssetService:CreateEditableMesh() end)
 	if not ok or not mesh then
 		error("EditableMesh を作れません: " .. tostring(mesh))
@@ -441,7 +433,7 @@ local function buildChunkMesh(data, positions, faceList, flipZ, center, rotate)
 		local n = data.vn[vi]
 		if not n then return nil end
 		local vec = Vector3.new(n[1], n[2], n[3] * flipZ)
-		vec = rotVec(vec, rotate)
+		vec = rotCF * vec
 		if vec.Magnitude < 1e-6 then return nil end
 		vec = vec.Unit
 		local key = quantKey(vec.X, vec.Y, vec.Z)
@@ -506,7 +498,7 @@ local function makeMeshPart(mesh)
 	error("MeshPart を作成できませんでした: " .. tostring(res) .. " / " .. tostring(res2))
 end
 
--- ===== 対象パーツ解決（R6 / R15 / あいまい一致） =====
+-- ===== 名前・対象パーツ =====
 
 local function normName(s)
 	local t = string.gsub(tostring(s), "[^%w]", "")
@@ -563,30 +555,6 @@ local function fuzzyParts(char, key)
 	return out
 end
 
-local function describeTarget(primary, parts)
-	local inv = primary.CFrame:Inverse()
-	local minV = Vector3.new(math.huge, math.huge, math.huge)
-	local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
-	for _, p in ipairs(parts) do
-		local rel = inv * p.CFrame
-		local hs = p.Size * 0.5
-		for _, sx in ipairs({ -1, 1 }) do
-			for _, sy in ipairs({ -1, 1 }) do
-				for _, sz in ipairs({ -1, 1 }) do
-					local v = rel * Vector3.new(hs.X * sx, hs.Y * sy, hs.Z * sz)
-					minV = minV:Min(v)
-					maxV = maxV:Max(v)
-				end
-			end
-		end
-	end
-	local size = maxV - minV
-	if size.X < 1e-3 or size.Y < 1e-3 or size.Z < 1e-3 then
-		return { Primary = primary, Center = Vector3.zero, Size = primary.Size }
-	end
-	return { Primary = primary, Center = (minV + maxV) / 2, Size = size }
-end
-
 local function guessKey(url)
 	local fname = string.match(url, "([^/]+)$") or url
 	local key = string.lower(fname)
@@ -615,103 +583,149 @@ local function guessKey(url)
 	return nil
 end
 
--- ===== メッシュ生成 =====
+local function resolveTargetList(item, url, char, charMap, rigType)
+	if item.Part then
+		local list = type(item.Part) == "table" and item.Part or { item.Part }
+		return findPartsByNames(charMap, list)
+	elseif item.Parts then
+		return findPartsByNames(charMap, item.Parts)
+	end
+	local key = guessKey(url)
+	if not key then return {} end
+	if PART_GROUPS[key] then
+		local names = (rigType == "R15") and PART_GROUPS[key].R15 or PART_GROUPS[key].R6
+		local out = findPartsByNames(charMap, names)
+		if #out == 0 then out = fuzzyParts(char, key) end
+		return out
+	end
+	return fuzzyParts(char, key)
+end
 
-local function buildMeshParts(data, scale, name, placeCFrame, target, rotate)
-	local flipZ = CONFIG.FlipZ and -1 or 1
-
-	local positions = table.create(#data.v)
+local function describeTarget(primary, parts)
+	local inv = primary.CFrame:Inverse()
 	local minV = Vector3.new(math.huge, math.huge, math.huge)
 	local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
-	for i, p in ipairs(data.v) do
-		local pos = Vector3.new(p[1], p[2], p[3] * flipZ) * scale
-		pos = rotVec(pos, rotate)
-		positions[i] = pos
-		minV = minV:Min(pos)
-		maxV = maxV:Max(pos)
-	end
-	if CONFIG.Center then
-		local c = (minV + maxV) / 2
-		for i = 1, #positions do
-			positions[i] = positions[i] - c
-		end
-		minV = minV - c
-		maxV = maxV - c
-	end
-
-	-- 対象パーツに合わせる
-	if target then
-		local size = maxV - minV
-		local mid = (minV + maxV) / 2
-		local ts = target.Size
-		local mode = CONFIG.FitMode or "none"
-		if CONFIG.FitToPart == false then
-			mode = "none"
-		end
-
-		if mode == "stretch" then
-			local fx = ts.X / math.max(size.X, 1e-4)
-			local fy = ts.Y / math.max(size.Y, 1e-4)
-			local fz = ts.Z / math.max(size.Z, 1e-4)
-			for i = 1, #positions do
-				local p = positions[i]
-				positions[i] = target.Center + Vector3.new((p.X - mid.X) * fx, (p.Y - mid.Y) * fy, (p.Z - mid.Z) * fz)
-			end
-			minV = target.Center - ts * 0.5
-			maxV = target.Center + ts * 0.5
-			print(string.format("[GitHubMesh]   fit=stretch 倍率 X=%.3f Y=%.3f Z=%.3f", fx, fy, fz))
-
-		elseif mode == "uniform" then
-			local axis = CONFIG.FitAxis or "auto"
-			local k
-			if axis == "X" then
-				k = ts.X / math.max(size.X, 1e-4)
-			elseif axis == "Y" then
-				k = ts.Y / math.max(size.Y, 1e-4)
-			elseif axis == "Z" then
-				k = ts.Z / math.max(size.Z, 1e-4)
-			else
-				if size.X >= size.Y and size.X >= size.Z then
-					k = ts.X / math.max(size.X, 1e-4)
-				elseif size.Y >= size.X and size.Y >= size.Z then
-					k = ts.Y / math.max(size.Y, 1e-4)
-				else
-					k = ts.Z / math.max(size.Z, 1e-4)
+	for _, p in ipairs(parts) do
+		local rel = inv * p.CFrame
+		local hs = p.Size * 0.5
+		for _, sx in ipairs({ -1, 1 }) do
+			for _, sy in ipairs({ -1, 1 }) do
+				for _, sz in ipairs({ -1, 1 }) do
+					local v = rel * Vector3.new(hs.X * sx, hs.Y * sy, hs.Z * sz)
+					minV = minV:Min(v)
+					maxV = maxV:Max(v)
 				end
 			end
-			for i = 1, #positions do
-				positions[i] = target.Center + (positions[i] - mid) * k
-			end
-			local ns = size * k
-			minV = target.Center - ns * 0.5
-			maxV = target.Center + ns * 0.5
-			print(string.format("[GitHubMesh]   fit=uniform 倍率=%.3f メッシュ寸法 %.2f, %.2f, %.2f（対象 %.2f, %.2f, %.2f）",
-				k, ns.X, ns.Y, ns.Z, ts.X, ts.Y, ts.Z))
-
-		else
-			-- "none": 形も寸法もそのまま、中心だけ合わせる
-			local delta = target.Center - mid
-			for i = 1, #positions do
-				positions[i] = positions[i] + delta
-			end
-			minV = minV + delta
-			maxV = maxV + delta
-			print(string.format("[GitHubMesh]   fit=none メッシュ寸法 %.2f, %.2f, %.2f（対象 %.2f, %.2f, %.2f）",
-				size.X, size.Y, size.Z, ts.X, ts.Y, ts.Z))
 		end
 	end
+	local size = maxV - minV
+	if size.X < 1e-3 or size.Y < 1e-3 or size.Z < 1e-3 then
+		return { Primary = primary, Center = Vector3.zero, Size = primary.Size }
+	end
+	return { Primary = primary, Center = (minV + maxV) / 2, Size = size }
+end
 
+-- ===== バウンディングボックス・変換 =====
+
+local function rawBounds(data, flipZ)
+	local mn = Vector3.new(math.huge, math.huge, math.huge)
+	local mx = Vector3.new(-math.huge, -math.huge, -math.huge)
+	for _, p in ipairs(data.v) do
+		local v = Vector3.new(p[1], p[2], p[3] * flipZ)
+		mn = mn:Min(v)
+		mx = mx:Max(v)
+	end
+	return mn, mx
+end
+
+local function arrayBounds(arr)
+	local mn = Vector3.new(math.huge, math.huge, math.huge)
+	local mx = Vector3.new(-math.huge, -math.huge, -math.huge)
+	for _, p in ipairs(arr) do
+		mn = mn:Min(p)
+		mx = mx:Max(p)
+	end
+	return mn, mx
+end
+
+local function applyTransform(data, flipZ, rotCF, centerSub, scale)
+	local arr = table.create(#data.v)
+	for i, p in ipairs(data.v) do
+		local v = Vector3.new(p[1], p[2], p[3] * flipZ) - centerSub
+		arr[i] = (rotCF * v) * scale
+	end
+	return arr
+end
+
+local function detectShared(loaded)
+	local maxCenterDist = 0
+	for i = 1, #loaded do
+		for j = i + 1, #loaded do
+			local d = (loaded[i].center - loaded[j].center).Magnitude
+			if d > maxCenterDist then maxCenterDist = d end
+		end
+	end
+	local sumDiag = 0
+	for _, it in ipairs(loaded) do
+		sumDiag = sumDiag + it.size.Magnitude
+	end
+	local avgDiag = sumDiag / math.max(#loaded, 1)
+	local shared = maxCenterDist > avgDiag * 0.5
+	return shared, maxCenterDist, avgDiag
+end
+
+local function isBodyPartName(part)
+	local n = normName(part.Name)
+	return n ~= "head" and n ~= "humanoidrootpart"
+end
+
+local function getBodyParts(char)
+	local out = {}
+	for _, d in ipairs(char:GetChildren()) do
+		if d:IsA("BasePart") and not d:GetAttribute(ATTR_APPLIED) and isBodyPartName(d) then
+			out[#out + 1] = d
+		end
+	end
+	return out
+end
+
+local function localBoundsOfParts(parts, invRoot)
+	local minV = Vector3.new(math.huge, math.huge, math.huge)
+	local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
+	for _, p in ipairs(parts) do
+		local rel = invRoot * p.CFrame
+		local hs = p.Size * 0.5
+		for _, sx in ipairs({ -1, 1 }) do
+			for _, sy in ipairs({ -1, 1 }) do
+				for _, sz in ipairs({ -1, 1 }) do
+					local v = rel * Vector3.new(hs.X * sx, hs.Y * sy, hs.Z * sz)
+					minV = minV:Min(v)
+					maxV = maxV:Max(v)
+				end
+			end
+		end
+	end
+	return minV, maxV
+end
+
+-- ===== パーツ生成 =====
+
+-- positions は baseFrame のローカル座標（原点 = baseFrame）
+-- weldTarget が nil ならワークスペースに配置
+local function spawnPiece(data, positions, name, baseFrame, weldTarget, flipZ, rotCF)
 	local tris = data.tris
 	local triCount = #tris
 	local chunkSize = math.clamp(CONFIG.MaxTrianglesPerPart or 8000, 500, 9000)
 
+	local fullMin, fullMax = arrayBounds(positions)
+	local fullSize = fullMax - fullMin
+
 	local faceOrder = nil
 	if CONFIG.SortChunks ~= false and triCount > chunkSize then
-		local size = maxV - minV
 		local axis = 1
-		if size.Y >= size.X and size.Y >= size.Z then
+		if fullSize.Y >= fullSize.X and fullSize.Y >= fullSize.Z then
 			axis = 2
-		elseif size.Z >= size.X and size.Z >= size.Y then
+		elseif fullSize.Z >= fullSize.X and fullSize.Z >= fullSize.Y then
 			axis = 3
 		end
 		local keys = table.create(triCount)
@@ -737,8 +751,6 @@ local function buildMeshParts(data, scale, name, placeCFrame, target, rotate)
 	end
 
 	local model = nil
-	local created = 0
-
 	for pi = 1, partCount do
 		local first = (pi - 1) * chunkSize + 1
 		local last = math.min(pi * chunkSize, triCount)
@@ -760,7 +772,7 @@ local function buildMeshParts(data, scale, name, placeCFrame, target, rotate)
 		local cc = (cmin + cmax) / 2
 		local csize = cmax - cmin
 
-		local mesh, nv, nu, nn, nf = buildChunkMesh(data, positions, faceList, flipZ, cc, rotate)
+		local mesh, nv, nu, nn, nf = buildChunkMesh(data, positions, faceList, cc, flipZ, rotCF)
 		local part = makeMeshPart(mesh)
 		pcall(function() mesh:Destroy() end)
 
@@ -768,23 +780,30 @@ local function buildMeshParts(data, scale, name, placeCFrame, target, rotate)
 		part.Size = Vector3.new(math.max(csize.X, 0.001), math.max(csize.Y, 0.001), math.max(csize.Z, 0.001))
 		part.CanQuery = false
 		part.CanTouch = false
+		pcall(function()
+			part.Material = CONFIG.Material or Enum.Material.SmoothPlastic
+			part.Color = CONFIG.Color or Color3.fromRGB(255, 255, 255)
+			if CONFIG.Texture then
+				part.TextureID = CONFIG.Texture
+			end
+		end)
 
-		if target then
+		if weldTarget then
 			part.Anchored = false
 			part.Massless = true
 			part.CanCollide = false
-			part.CFrame = target.Primary.CFrame * CFrame.new(cc)
+			part.CFrame = baseFrame * CFrame.new(cc)
 			part:SetAttribute(ATTR_APPLIED, true)
-			part.Parent = target.Primary
+			part.Parent = weldTarget
 			local weld = Instance.new("WeldConstraint")
 			weld.Name = "GHMeshWeld"
-			weld.Part0 = target.Primary
+			weld.Part0 = weldTarget
 			weld.Part1 = part
 			weld.Parent = part
 		else
 			part.Anchored = CONFIG.Anchored
 			part.CanCollide = CONFIG.CanCollide
-			part.CFrame = placeCFrame * CFrame.new(cc)
+			part.CFrame = baseFrame * CFrame.new(cc)
 			if partCount > 1 then
 				if not model then
 					model = Instance.new("Model")
@@ -795,17 +814,13 @@ local function buildMeshParts(data, scale, name, placeCFrame, target, rotate)
 				part.Parent = workspace
 			end
 		end
-		created = created + 1
-
 		print(string.format("[GitHubMesh]   %s %d/%d verts=%d uvs=%d normals=%d faces=%d Size=%s",
 			part.Name, pi, partCount, nv, nu, nn, nf, tostring(part.Size)))
 	end
-
 	if model then
-		model.WorldPivot = placeCFrame
+		model.WorldPivot = baseFrame
 		model.Parent = workspace
 	end
-
 	return partCount
 end
 
@@ -889,6 +904,19 @@ local function waitForCharacter()
 	return char
 end
 
+local function rotationCFrame(rot)
+	if not rot then
+		return CFrame.new()
+	end
+	local rx, ry, rz = rot.X or 0, rot.Y or 0, rot.Z or 0
+	if rx == 0 and ry == 0 and rz == 0 then
+		return CFrame.new()
+	end
+	return CFrame.Angles(math.rad(rx), math.rad(ry), math.rad(rz))
+end
+
+-- ===== メイン =====
+
 local function main()
 	local entries = {}
 	for _, item in ipairs(CONFIG.Urls or {}) do
@@ -899,7 +927,6 @@ local function main()
 				Part = item.Part,
 				Parts = item.Parts,
 				Rotate = item.Rotate or item.Rotation,
-				FitMode = item.FitMode,
 			}
 		elseif type(item) == "string" and item ~= "" then
 			entries[#entries + 1] = { Url = item }
@@ -925,7 +952,6 @@ local function main()
 	local char = waitForCharacter()
 	local rigType = "R6"
 	local charMap = nil
-
 	if CONFIG.ApplyToCharacter then
 		if not char then
 			print("[GitHubMesh] キャラクターが見つかりません。ワークスペースに配置します")
@@ -947,90 +973,190 @@ local function main()
 		end
 	end
 
-	local baseCFrame = resolveBaseCFrame(char)
-	local placedFiles, totalParts, anyApplied = 0, 0, false
+	-- ===== 全ファイルを読み込む =====
+	local flipZ = CONFIG.FlipZ and -1 or 1
+	local loaded = {}
+	local totalMin = Vector3.new(math.huge, math.huge, math.huge)
+	local totalMax = Vector3.new(-math.huge, -math.huge, -math.huge)
 
 	for i, item in ipairs(entries) do
 		local okOne, err = pcall(function()
 			print(string.format("[GitHubMesh] %d/%d ダウンロード中: %s", i, #entries, item.Url))
 			local raw = fetchBinary(item.Url)
 			local data = parseFileMesh(raw)
-			print(string.format("[GitHubMesh] %d/%d version=%s v=%d faces=%d", i, #entries, data.version, #data.v, #data.tris))
-
-			local name = CONFIG.Name .. "_" .. i
-			local target = nil
-			local targetList = nil
-
-			if CONFIG.ApplyToCharacter and char and charMap then
-				if item.Part then
-					local list = type(item.Part) == "table" and item.Part or { item.Part }
-					targetList = findPartsByNames(charMap, list)
-				elseif item.Parts then
-					targetList = findPartsByNames(charMap, item.Parts)
-				else
-					local key = guessKey(item.Url)
-					if key and PART_GROUPS[key] then
-						local names = (rigType == "R15") and PART_GROUPS[key].R15 or PART_GROUPS[key].R6
-						targetList = findPartsByNames(charMap, names)
-						if #targetList == 0 then
-							targetList = fuzzyParts(char, key)
-						end
-					elseif key then
-						targetList = fuzzyParts(char, key)
-					end
-				end
-
-				if targetList and #targetList > 0 then
-					local primary = targetList[1]
-					target = describeTarget(primary, targetList)
-					local tnames = {}
-					for _, p in ipairs(targetList) do
-						tnames[#tnames + 1] = p.Name
-					end
-					print(string.format("[GitHubMesh] %d/%d 対象: %s（基準=%s, サイズ %.2f, %.2f, %.2f）",
-						i, #entries, table.concat(tnames, "+"), primary.Name, target.Size.X, target.Size.Y, target.Size.Z))
-				end
-			end
-
-			local rotate = item.Rotate or CONFIG.Rotation
-
-			if target then
-				local partCount = buildMeshParts(data, item.Scale or CONFIG.Scale, name, nil, target, rotate)
-				if CONFIG.HideOriginal ~= false then
-					for _, p in ipairs(targetList) do
-						hideOriginalPart(p)
-					end
-				end
-				anyApplied = true
-				placedFiles = placedFiles + 1
-				totalParts = totalParts + partCount
-				print(string.format("[GitHubMesh] %d/%d 適用完了: %s → %s（%d パート）",
-					i, #entries, name, target.Primary.Name, partCount))
-			else
-				if CONFIG.ApplyToCharacter then
-					print(string.format("[GitHubMesh] %d/%d 適用先が見つからないためワークスペースに配置します。Part = \"パーツ名\" / Parts = {...} で指定できます", i, #entries))
-				end
-				local placeCFrame = baseCFrame * layoutOffset(i, #entries)
-				local partCount = buildMeshParts(data, item.Scale or CONFIG.Scale, name, placeCFrame, nil, rotate)
-				placedFiles = placedFiles + 1
-				totalParts = totalParts + partCount
-				print(string.format("[GitHubMesh] %d/%d 配置完了: %s（%d パート）", i, #entries, name, partCount))
-			end
+			local mn, mx = rawBounds(data, flipZ)
+			print(string.format("[GitHubMesh] %d/%d version=%s v=%d faces=%d",
+				i, #entries, data.version, #data.v, #data.tris))
+			loaded[#loaded + 1] = {
+				item = item,
+				url = item.Url,
+				data = data,
+				minV = mn,
+				maxV = mx,
+				size = mx - mn,
+				center = (mn + mx) / 2,
+			}
+			totalMin = totalMin:Min(mn)
+			totalMax = totalMax:Max(mx)
 		end)
 		if not okOne then
 			print(string.format("[GitHubMesh] %d/%d 失敗: %s", i, #entries, tostring(err)))
 		end
 	end
+	if #loaded == 0 then
+		error("読み込めた .mesh が0個でした")
+	end
 
-	if anyApplied and CONFIG.HideClothing ~= false then
-		local okC, errC = pcall(hideClothing, char)
-		if not okC then
-			print("[GitHubMesh] 服の非表示に失敗: " .. tostring(errC))
+	-- ===== 配置方式の決定 =====
+	local mode = CONFIG.AssemblyMode or "auto"
+	if mode == "auto" then
+		local shared, dist, diag = detectShared(loaded)
+		mode = shared and "shared" or "perpart"
+		print(string.format("[GitHubMesh] 自動判定: %s（パーツ中心の広がり %.2f / 平均パーツサイズ %.2f）",
+			mode == "shared" and "共有座標の1体の体" or "パーツ別ローカル座標", dist, diag))
+	end
+	print(string.format("[GitHubMesh] AssemblyMode=%s ファイル数=%d", mode, #loaded))
+
+	local rootPart = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head"))
+	local canApply = CONFIG.ApplyToCharacter and char and rootPart
+	local placedFiles, totalParts, anyApplied = 0, 0, false
+
+	if mode == "shared" and canApply then
+		-- 5個を1体の体として、共有座標のままキャラに重ねる
+		local rot = CONFIG.Rotation
+		local rotCF = rotationCFrame(rot)
+		local bodyParts = getBodyParts(char)
+		local invRoot = rootPart.CFrame:Inverse()
+		local lmin, lmax = localBoundsOfParts(bodyParts, invRoot)
+		if #bodyParts == 0 or lmax.X < lmin.X then
+			lmin, lmax = Vector3.new(-1, -3, -1), Vector3.new(1, 3, 1)
+		end
+
+		local meshMid = (totalMin + totalMax) / 2
+		local meshH = totalMax.Y - totalMin.Y
+		local bodyH = lmax.Y - lmin.Y
+		local k = (CONFIG.FitToCharacter and (bodyH / math.max(meshH, 1e-4)) or 1) * (CONFIG.Scale or 1)
+		print(string.format("[GitHubMesh] 全体: メッシュ高さ %.2f → 体の高さ %.2f（倍率 %.3f）",
+			meshH, bodyH, k))
+
+		local positionsList = {}
+		local aMin = Vector3.new(math.huge, math.huge, math.huge)
+		local aMax = Vector3.new(-math.huge, -math.huge, -math.huge)
+		for idx, it in ipairs(loaded) do
+			local pos = applyTransform(it.data, flipZ, rotCF, meshMid, k)
+			positionsList[idx] = pos
+			local bmn, bmx = arrayBounds(pos)
+			aMin = aMin:Min(bmn)
+			aMax = aMax:Max(bmx)
+		end
+
+		-- 全体をキャラの体（Headを除く）の中心・上端に合わせる
+		local delta = Vector3.new(
+			(lmin.X + lmax.X) / 2 - (aMin.X + aMax.X) / 2 + CONFIG.Offset.X,
+			lmax.Y - aMax.Y + CONFIG.Offset.Y,
+			(lmin.Z + lmax.Z) / 2 - (aMin.Z + aMax.Z) / 2 + CONFIG.Offset.Z
+		)
+		for idx = 1, #positionsList do
+			local pos = positionsList[idx]
+			for vi = 1, #pos do
+				pos[vi] = pos[vi] + delta
+			end
+		end
+		print(string.format("[GitHubMesh] 全体オフセット %.2f, %.2f, %.2f", delta.X, delta.Y, delta.Z))
+
+		for idx, it in ipairs(loaded) do
+			local okOne, err = pcall(function()
+				local targetList = {}
+				if charMap then
+					targetList = resolveTargetList(it.item, it.url, char, charMap, rigType)
+				end
+				local primary = (#targetList > 0) and targetList[1] or rootPart
+				local name = CONFIG.Name .. "_" .. idx
+				print(string.format("[GitHubMesh] %d/%d 配置: %s → %s", idx, #loaded, name, primary.Name))
+				local pc = spawnPiece(it.data, positionsList[idx], name, rootPart.CFrame, primary, flipZ, rotCF)
+				placedFiles = placedFiles + 1
+				totalParts = totalParts + pc
+				anyApplied = true
+			end)
+			if not okOne then
+				print(string.format("[GitHubMesh] %d/%d 失敗: %s", idx, #loaded, tostring(err)))
+			end
+		end
+
+		if CONFIG.HideOriginal ~= false then
+			for _, p in ipairs(bodyParts) do
+				hideOriginalPart(p)
+			end
+		end
+		if CONFIG.HideClothing ~= false then
+			local okC, errC = pcall(hideClothing, char)
+			if not okC then
+				print("[GitHubMesh] 服の非表示に失敗: " .. tostring(errC))
+			end
+		end
+
+	else
+		-- perpart モード（またはキャラ未取得でワークスペース配置）
+		local baseCFrame = resolveBaseCFrame(char)
+		for idx, it in ipairs(loaded) do
+			local okOne, err = pcall(function()
+				local item = it.item
+				local targetList = {}
+				if canApply and charMap then
+					targetList = resolveTargetList(item, it.url, char, charMap, rigType)
+				end
+				local rotCF = rotationCFrame(item.Rotate or CONFIG.Rotation)
+				local k = item.Scale or CONFIG.Scale or 1
+				local name = CONFIG.Name .. "_" .. idx
+				local pieceMid = (it.minV + it.maxV) / 2
+
+				if canApply and #targetList > 0 then
+					local primary = targetList[1]
+					local target = describeTarget(primary, targetList)
+					local positions = applyTransform(it.data, flipZ, rotCF, pieceMid, k)
+					for vi = 1, #positions do
+						positions[vi] = positions[vi] + target.Center
+					end
+					print(string.format("[GitHubMesh] %d/%d 対象: %s サイズ %.2f, %.2f, %.2f",
+						idx, #loaded, primary.Name, target.Size.X, target.Size.Y, target.Size.Z))
+					local pc = spawnPiece(it.data, positions, name, primary.CFrame, primary, flipZ, rotCF)
+					if CONFIG.HideOriginal ~= false then
+						for _, p in ipairs(targetList) do
+							hideOriginalPart(p)
+						end
+					end
+					anyApplied = true
+					placedFiles = placedFiles + 1
+					totalParts = totalParts + pc
+					print(string.format("[GitHubMesh] %d/%d 適用完了: %s → %s（%d パート）",
+						idx, #loaded, name, primary.Name, pc))
+				else
+					if canApply then
+						print(string.format("[GitHubMesh] %d/%d 適用先が見つからないためワークスペースに配置します", idx, #loaded))
+					end
+					local positions = applyTransform(it.data, flipZ, rotCF, pieceMid, k)
+					local placeCFrame = baseCFrame * layoutOffset(idx, #loaded)
+					local pc = spawnPiece(it.data, positions, name, placeCFrame, nil, flipZ, rotCF)
+					placedFiles = placedFiles + 1
+					totalParts = totalParts + pc
+					print(string.format("[GitHubMesh] %d/%d 配置完了: %s（%d パート）", idx, #loaded, name, pc))
+				end
+			end)
+			if not okOne then
+				print(string.format("[GitHubMesh] %d/%d 失敗: %s", idx, #loaded, tostring(err)))
+			end
+		end
+
+		if anyApplied and CONFIG.HideClothing ~= false then
+			local okC, errC = pcall(hideClothing, char)
+			if not okC then
+				print("[GitHubMesh] 服の非表示に失敗: " .. tostring(errC))
+			end
 		end
 	end
 
 	print(string.format("[GitHubMesh] 完了: %d/%d ファイル、合計 %d パート（%s）",
-		placedFiles, #entries, totalParts,
+		placedFiles, #loaded, totalParts,
 		anyApplied and "キャラクターに適用済み" or "ワークスペースに配置"))
 end
 
