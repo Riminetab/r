@@ -1,0 +1,253 @@
+--!nolint
+-- エグゼキューターに貼り付けて実行するタイプ（クライアント側）
+
+local CONFIG = {
+	-- raw URL / GitHub の blob URL / GitHub API の contents URL のどれでもOK
+	Url = "https://raw.githubusercontent.com/OWNER/REPO/main/mesh.obj",
+	Scale = 1,
+	Center = true,          -- バウンディングボックス中心を原点に合わせる
+	FlipZ = true,           -- OBJ(右手系) → Roblox。向きが裏なら false
+	FlipWinding = true,     -- FlipZ とセットで表裏を維持
+	Anchored = true,
+	CanCollide = false,
+	Name = "GitHubMesh",
+	RemoveOld = true,       -- 前回この名前で置いたものを消してから置く
+	-- Position を nil にすると「自分のキャラの前 Distance スタッド」に出る
+	Position = nil,         -- 例: Vector3.new(0, 5, 0)
+	Distance = 12,
+}
+
+local Players = game:GetService("Players")
+local AssetService = game:GetService("AssetService")
+local HttpService = game:GetService("HttpService")
+
+local function toRawUrl(url)
+	local owner, repo, ref, path = url:match("^https://github%.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$")
+	if owner then
+		return string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", owner, repo, ref, path)
+	end
+	return url
+end
+
+local function httpGet(url)
+	local fn = game.HttpGet or game.HttpGetAsync
+	if fn then
+		local ok, body = pcall(fn, game, url)
+		if ok and type(body) == "string" and #body > 0 then
+			return body
+		end
+		if not ok then
+			error("HttpGet 失敗: " .. tostring(body))
+		end
+	end
+	-- HttpGet が無い / 失敗したときの予備
+	local req = (syn and syn.request) or (http and http.request) or request or http_request
+	if req then
+		local res = req({ Url = url, Method = "GET" })
+		if res and res.Success and res.Body then
+			return res.Body
+		end
+		error("request 失敗: " .. tostring(res and res.StatusMessage or "unknown"))
+	end
+	error("このエグゼキューターには game:HttpGet も request もありません")
+end
+
+local function fetchText(url)
+	local body = httpGet(toRawUrl(url))
+	-- GitHub contents API の JSON（base64）にも対応
+	if body:sub(1, 1) == "{" then
+		local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+		if ok and type(data) == "table" and type(data.content) == "string" then
+			local clean = (data.content:gsub("%s", ""))
+			if crypt and crypt.base64 and crypt.base64.decode then
+				body = crypt.base64.decode(clean)
+			else
+				body = HttpService:Base64Decode(clean)
+			end
+		end
+	end
+	return body
+end
+
+local function parseOBJ(text)
+	local v, vt, vn, tris = {}, {}, {}, {}
+
+	local function resolve(i, count)
+		if i < 0 then return count + i + 1 end
+		return i
+	end
+
+	for line in text:gmatch("[^\r\n]+") do
+		local clean = line:gsub("#.*$", "")
+		local kind, rest = clean:match("^(%S+)%s*(.-)%s*$")
+		if kind == "v" then
+			local x, y, z = rest:match("(%S+)%s+(%S+)%s+(%S+)")
+			table.insert(v, { tonumber(x), tonumber(y), tonumber(z) })
+		elseif kind == "vt" then
+			local u, w = rest:match("(%S+)%s+(%S+)")
+			table.insert(vt, { tonumber(u), tonumber(w) })
+		elseif kind == "vn" then
+			local x, y, z = rest:match("(%S+)%s+(%S+)%s+(%S+)")
+			table.insert(vn, { tonumber(x), tonumber(y), tonumber(z) })
+		elseif kind == "f" then
+			local corners = {}
+			for corner in rest:gmatch("%S+") do
+				local p = string.split(corner, "/")
+				local vi = tonumber(p[1])
+				if vi then
+					local ti = tonumber(p[2] or "")
+					local ni = tonumber(p[3] or "")
+					table.insert(corners, {
+						v = resolve(vi, #v),
+						t = ti and resolve(ti, #vt) or nil,
+						n = ni and resolve(ni, #vn) or nil,
+					})
+				end
+			end
+			-- 多角形は扇形に三角形分割
+			for i = 2, #corners - 1 do
+				local a, b, c = corners[1], corners[i], corners[i + 1]
+				if CONFIG.FlipWinding then
+					table.insert(tris, { a, c, b })
+				else
+					table.insert(tris, { a, b, c })
+				end
+			end
+		end
+	end
+	return { v = v, vt = vt, vn = vn, tris = tris }
+end
+
+local function buildEditableMesh(data)
+	local ok, mesh = pcall(function() return AssetService:CreateEditableMesh() end)
+	if not ok or not mesh then
+		error("EditableMesh を作れません（この体験で Mesh/Image API が有効でない可能性があります）: " .. tostring(mesh))
+	end
+
+	local minV = Vector3.new(math.huge, math.huge, math.huge)
+	local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
+	local positions = table.create(#data.v)
+	for i, p in ipairs(data.v) do
+		local pos = Vector3.new(p[1], p[2], CONFIG.FlipZ and -p[3] or p[3]) * CONFIG.Scale
+		positions[i] = pos
+		minV = minV:Min(pos)
+		maxV = maxV:Max(pos)
+	end
+	local center = CONFIG.Center and (minV + maxV) / 2 or Vector3.zero
+
+	local vertexIds = table.create(#positions)
+	for i, pos in ipairs(positions) do
+		vertexIds[i] = mesh:AddVertex(pos - center)
+	end
+
+	local normalIds, uvIds = {}, {}
+	local function getNormalId(i)
+		local id = normalIds[i]
+		if not id then
+			local n = data.vn[i]
+			local vec = Vector3.new(n[1], n[2], CONFIG.FlipZ and -n[3] or n[3])
+			id = mesh:AddNormal(vec.Unit)
+			normalIds[i] = id
+		end
+		return id
+	end
+	local function getUvId(i)
+		local id = uvIds[i]
+		if not id then
+			local t = data.vt[i]
+			-- OBJ の V は下向き基準なので反転
+			id = mesh:AddUV(Vector2.new(t[1], 1 - t[2]))
+			uvIds[i] = id
+		end
+		return id
+	end
+
+	for _, tri in ipairs(data.tris) do
+		local a, b, c = tri[1], tri[2], tri[3]
+		local fid = mesh:AddTriangle(vertexIds[a.v], vertexIds[b.v], vertexIds[c.v])
+		if a.t and b.t and c.t then
+			mesh:SetFaceUVs(fid, { getUvId(a.t), getUvId(b.t), getUvId(c.t) })
+		end
+		if a.n and b.n and c.n then
+			mesh:SetFaceNormals(fid, { getNormalId(a.n), getNormalId(b.n), getNormalId(c.n) })
+		end
+	end
+
+	return mesh
+end
+
+local function makeMeshPart(mesh)
+	local okContent, content = pcall(function() return Content.fromObject(mesh) end)
+	if not okContent or not content then
+		error("Content.fromObject が使えません: " .. tostring(content))
+	end
+
+	-- 1) 通常の方法
+	local ok, res = pcall(function()
+		return AssetService:CreateMeshPartAsync(content, {
+			CollisionFidelity = Enum.CollisionFidelity.Default,
+			RenderFidelity = Enum.RenderFidelity.Automatic,
+		})
+	end)
+	if ok and typeof(res) == "Instance" then
+		return res
+	end
+
+	-- 2) 予備: MeshPart.MeshContent に直接入れる
+	local ok2, res2 = pcall(function()
+		local mp = Instance.new("MeshPart")
+		mp.MeshContent = content
+		return mp
+	end)
+	if ok2 and typeof(res2) == "Instance" then
+		return res2
+	end
+
+	error("MeshPart を作成できませんでした: " .. tostring(res) .. " / " .. tostring(res2))
+end
+
+local function resolveCFrame()
+	if CONFIG.Position then
+		return CFrame.new(CONFIG.Position)
+	end
+	local char = Players.LocalPlayer and Players.LocalPlayer.Character
+	local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head"))
+	if root then
+		return root.CFrame * CFrame.new(0, 2, -CONFIG.Distance)
+	end
+	return CFrame.new(0, 5, 0)
+end
+
+local function main()
+	if CONFIG.RemoveOld then
+		for _, inst in ipairs(workspace:GetChildren()) do
+			if inst.Name == CONFIG.Name then
+				inst:Destroy()
+			end
+		end
+	end
+
+	print("[GitHubMesh] ダウンロード中...")
+	local text = fetchText(CONFIG.Url)
+	local data = parseOBJ(text)
+	print(string.format("[GitHubMesh] v=%d vt=%d vn=%d tris=%d", #data.v, #data.vt, #data.vn, #data.tris))
+	if #data.tris == 0 then
+		error("三角形が0個でした（OBJ 形式か確認してください）")
+	end
+
+	local mesh = buildEditableMesh(data)
+	local part = makeMeshPart(mesh)
+	part.Name = CONFIG.Name
+	part.Anchored = CONFIG.Anchored
+	part.CanCollide = CONFIG.CanCollide
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CFrame = resolveCFrame()
+	part.Parent = workspace
+	print("[GitHubMesh] 完了 Size =", part.Size, "CFrame =", part.CFrame)
+end
+
+local ok, err = pcall(main)
+if not ok then
+	warn("[GitHubMesh] 失敗: " .. tostring(err))
+end
