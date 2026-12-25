@@ -1,20 +1,35 @@
 --!nolint
 -- エグゼキューターに貼り付けて実行するタイプ（クライアント側）
+-- GitHub 上の Roblox FileMesh（.mesh）を最大5個読み込んで配置する
 
 local CONFIG = {
-	-- raw URL / GitHub の blob URL / GitHub API の contents URL のどれでもOK
-	Url = "https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/torso.mesh",
+	-- 読み込む .mesh ファイル（最大5個）。raw URL / GitHub の blob URL / GitHub API の contents URL のどれでもOK
+	-- 要素は URL 文字列、または { Url = "...", Scale = 2 } の表でもOK
+	Urls = {
+		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh1.mesh",
+		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh2.mesh",
+		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh3.mesh",
+		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh4.mesh",
+		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh5.mesh",
+	},
+	MaxMeshes = 5,
+
 	Scale = 1,
 	Center = true,          -- バウンディングボックス中心を原点に合わせる
-	FlipZ = true,           -- OBJ(右手系) → Roblox。向きが裏なら false
-	FlipWinding = true,     -- FlipZ とセットで表裏を維持
+	FlipZ = false,          -- .mesh は Roblox と同じ座標系なので通常 false
+	FlipWinding = false,    -- 面が裏返って見えるなら true
+	FlipV = false,          -- テクスチャが上下逆になるなら true
+
 	Anchored = true,
 	CanCollide = false,
-	Name = "GitHubMesh",
-	RemoveOld = true,       -- 前回この名前で置いたものを消してから置く
-	-- Position を nil にすると「自分のキャラの前 Distance スタッド」に出る
+	Name = "GitHubMesh",    -- 実際の名前は GitHubMesh_1 ～ _5
+	RemoveOld = true,       -- 前回このスクリプトで置いたものを消してから置く
+
+	-- Position を nil にすると「自分のキャラの前 Distance スタッド」に並ぶ
 	Position = nil,         -- 例: Vector3.new(0, 5, 0)
 	Distance = 12,
+	Layout = "row",         -- "row"（横一列） / "stack"（縦に並べる） / "circle"（円形）
+	Spacing = 10,           -- メッシュ同士の間隔
 }
 
 local Players = game:GetService("Players")
@@ -40,7 +55,6 @@ local function httpGet(url)
 			error("HttpGet 失敗: " .. tostring(body))
 		end
 	end
-	-- HttpGet が無い / 失敗したときの予備
 	local req = (syn and syn.request) or (http and http.request) or request or http_request
 	if req then
 		local res = req({ Url = url, Method = "GET" })
@@ -52,83 +66,303 @@ local function httpGet(url)
 	error("このエグゼキューターには game:HttpGet も request もありません")
 end
 
-local function fetchText(url)
+local function fetchBinary(url)
 	local body = httpGet(toRawUrl(url))
 	-- GitHub contents API の JSON（base64）にも対応
-	if body:sub(1, 1) == "{" then
-		local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
-		if ok and type(data) == "table" and type(data.content) == "string" then
-			local clean = (data.content:gsub("%s", ""))
-			if crypt and crypt.base64 and crypt.base64.decode then
-				body = crypt.base64.decode(clean)
-			else
-				body = HttpService:Base64Decode(clean)
+	if string.sub(body, 1, 1) == "{" then
+		local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+		if ok and type(decoded) == "table" then
+			if type(decoded.content) == "string" and decoded.content ~= "" then
+				local clean = string.gsub(decoded.content, "%s", "")
+				if crypt and crypt.base64 and crypt.base64.decode then
+					body = crypt.base64.decode(clean)
+				else
+					body = HttpService:Base64Decode(clean)
+				end
+			elseif type(decoded.download_url) == "string" then
+				body = httpGet(decoded.download_url)
 			end
 		end
 	end
 	return body
 end
 
-local function parseOBJ(text)
-	local v, vt, vn, tris = {}, {}, {}, {}
+-- ===== FileMesh (.mesh) パーサー =====
 
-	local function resolve(i, count)
-		if i < 0 then return count + i + 1 end
-		return i
+local function newReader(s, pos)
+	local r = { s = s, pos = pos }
+	function r.u8()
+		local v = string.byte(r.s, r.pos)
+		r.pos = r.pos + 1
+		return v or 0
+	end
+	function r.u16()
+		local v = string.unpack("<I2", r.s, r.pos)
+		r.pos = r.pos + 2
+		return v
+	end
+	function r.u32()
+		local v = string.unpack("<I4", r.s, r.pos)
+		r.pos = r.pos + 4
+		return v
+	end
+	return r
+end
+
+local function parseFileMesh(raw)
+	if type(raw) ~= "string" or #raw == 0 then
+		error("ファイルが空です")
+	end
+	local nl = string.find(raw, "\n", 1, true)
+	if not nl then
+		error("FileMesh のヘッダ行が見つかりません（.mesh ファイルか確認してください）")
+	end
+	local headerLine = string.gsub(string.sub(raw, 1, nl - 1), "\r", "")
+	local verStr = string.match(headerLine, "^version%s+([%d%.]+)")
+	if not verStr then
+		error(string.format("FileMesh ではありません（先頭: %q）", string.sub(headerLine, 1, 24)))
+	end
+	local major = tonumber(string.match(verStr, "^(%d+)") or "") or 0
+	local minor = tonumber(string.match(verStr, "%.(%d+)") or "") or 0
+	local dataStart = nl + 1
+
+	-- data.tris の要素: { {v=.., t=.., n=..}, {...}, {...} }（1始まり・インデックスは頂点配列）
+	local data = { v = {}, vn = {}, vt = {}, tris = {}, version = verStr }
+	local numVerts = 0
+	local numFaces = 0
+
+	-- version 1.00 / 1.01（テキスト形式）
+	if major == 1 then
+		local body = string.gsub(string.sub(raw, dataStart), "\r", "")
+		local fl = string.find(body, "\n", 1, true)
+		local faceLine = fl and string.sub(body, 1, fl - 1) or body
+		local faces1 = tonumber(string.match(faceLine, "%d+") or "") or 0
+		local vecs = {}
+		for inner in string.gmatch(body, "%[([^%]]*)%]") do
+			local x, y, z = string.match(inner, "([^,]+),([^,]+),([^,]+)")
+			local px, py, pz = tonumber(x), tonumber(y), tonumber(z)
+			if px and py and pz then
+				vecs[#vecs + 1] = { px, py, pz }
+			end
+		end
+		local count = math.floor(#vecs / 3)
+		local k = (minor == 0) and 0.5 or 1 -- v1.00 は座標が2倍で入っている
+		for i = 1, count do
+			local p = vecs[(i - 1) * 3 + 1]
+			local n = vecs[(i - 1) * 3 + 2]
+			local t = vecs[(i - 1) * 3 + 3]
+			data.v[i] = { p[1] * k, p[2] * k, p[3] * k }
+			data.vn[i] = { n[1], n[2], n[3] }
+			data.vt[i] = { t[1], t[2] }
+		end
+		numVerts = count
+		numFaces = math.min(faces1, math.floor(count / 3))
+		for f = 1, numFaces do
+			local a = (f - 1) * 3 + 1
+			data.tris[f] = {
+				{ v = a, t = a, n = a },
+				{ v = a + 1, t = a + 1, n = a + 1 },
+				{ v = a + 2, t = a + 2, n = a + 2 },
+			}
+		end
+		if #data.tris == 0 then
+			error("三角形が0個でした（version " .. verStr .. "）")
+		end
+		data.mainFaces = #data.tris
+		return data
 	end
 
-	for line in text:gmatch("[^\r\n]+") do
-		local clean = line:gsub("#.*$", "")
-		local kind, rest = clean:match("^(%S+)%s*(.-)%s*$")
-		if kind == "v" then
-			local x, y, z = rest:match("(%S+)%s+(%S+)%s+(%S+)")
-			table.insert(v, { tonumber(x), tonumber(y), tonumber(z) })
-		elseif kind == "vt" then
-			local u, w = rest:match("(%S+)%s+(%S+)")
-			table.insert(vt, { tonumber(u), tonumber(w) })
-		elseif kind == "vn" then
-			local x, y, z = rest:match("(%S+)%s+(%S+)%s+(%S+)")
-			table.insert(vn, { tonumber(x), tonumber(y), tonumber(z) })
-		elseif kind == "f" then
-			local corners = {}
-			for corner in rest:gmatch("%S+") do
-				local p = string.split(corner, "/")
-				local vi = tonumber(p[1])
-				if vi then
-					local ti = tonumber(p[2] or "")
-					local ni = tonumber(p[3] or "")
-					table.insert(corners, {
-						v = resolve(vi, #v),
-						t = ti and resolve(ti, #vt) or nil,
-						n = ni and resolve(ni, #vn) or nil,
-					})
-				end
-			end
-			-- 多角形は扇形に三角形分割
-			for i = 2, #corners - 1 do
-				local a, b, c = corners[1], corners[i], corners[i + 1]
-				if CONFIG.FlipWinding then
-					table.insert(tris, { a, c, b })
-				else
-					table.insert(tris, { a, b, c })
+	local r = newReader(raw, dataStart)
+
+	local function checkCounts()
+		if numVerts <= 0 or numFaces <= 0 then
+			error("頂点または面が0です（version " .. verStr .. "）")
+		end
+		if numVerts * 32 > #raw then
+			error("頂点数がファイルサイズと合いません（" .. tostring(numVerts) .. "）")
+		end
+	end
+
+	local function readVerts(count, stride)
+		if stride < 32 then
+			error("頂点サイズが不正です: " .. tostring(stride))
+		end
+		local s, p = raw, r.pos
+		for i = 1, count do
+			local px = string.unpack("<f", s, p)
+			local py = string.unpack("<f", s, p + 4)
+			local pz = string.unpack("<f", s, p + 8)
+			local nx = string.unpack("<f", s, p + 12)
+			local ny = string.unpack("<f", s, p + 16)
+			local nz = string.unpack("<f", s, p + 20)
+			local tu = string.unpack("<f", s, p + 24)
+			local tv = string.unpack("<f", s, p + 28)
+			data.v[i] = { px, py, pz }
+			data.vn[i] = { nx, ny, nz }
+			data.vt[i] = { tu, tv }
+			p = p + stride
+		end
+		r.pos = p
+	end
+
+	local function readFaces(count, maxCount)
+		local s, p = raw, r.pos
+		local tris = data.tris
+		local limit = maxCount or count
+		for f = 1, count do
+			local a0 = string.unpack("<I4", s, p)
+			local b0 = string.unpack("<I4", s, p + 4)
+			local c0 = string.unpack("<I4", s, p + 8)
+			p = p + 12
+			if f <= limit then
+				local a, b, c = a0 + 1, b0 + 1, c0 + 1
+				if a >= 1 and b >= 1 and c >= 1 and a <= numVerts and b <= numVerts and c <= numVerts then
+					tris[#tris + 1] = {
+						{ v = a, t = a, n = a },
+						{ v = b, t = b, n = b },
+						{ v = c, t = c, n = c },
+					}
 				end
 			end
 		end
+		r.pos = p
 	end
-	return { v = v, vt = vt, vn = vn, tris = tris }
+
+	if major == 2 then
+		r.u16() -- sizeof header
+		local stride = r.u8()
+		r.u8()  -- sizeof face
+		numVerts = r.u32()
+		numFaces = r.u32()
+		checkCounts()
+		readVerts(numVerts, stride)
+		readFaces(numFaces, numFaces)
+
+	elseif major == 3 then
+		r.u16() -- sizeof header
+		local stride = r.u8()
+		r.u8()  -- sizeof face
+		local lodSize = r.u16()
+		local numLod = r.u16()
+		numVerts = r.u32()
+		numFaces = r.u32()
+		checkCounts()
+		readVerts(numVerts, stride)
+
+		local mainFaceCount = numFaces
+		if numLod >= 2 then
+			local lodPos = r.pos + numFaces * 12
+			local step = (lodSize >= 4) and lodSize or 4
+			if lodPos + step + 3 <= #raw then
+				local second = string.unpack("<I4", raw, lodPos + step)
+				if second > 0 and second <= numFaces then
+					mainFaceCount = second
+				end
+			end
+		end
+		readFaces(numFaces, mainFaceCount)
+
+	elseif major == 4 or major == 5 then
+		r.u16() -- sizeof header
+		r.u16() -- lodType
+		numVerts = r.u32()
+		numFaces = r.u32()
+		local numLod = r.u16()
+		local numBones = r.u16()
+		r.u32() -- sizeof boneNames
+		r.u16() -- numSubsets
+		r.u8()  -- numHighQualityLODs
+		r.u8()  -- padding
+		if major == 5 then
+			r.u32() -- facsDataFormat
+			r.u32() -- facsDataSize
+		end
+		checkCounts()
+		readVerts(numVerts, 40)
+		if numBones > 0 then
+			r.pos = r.pos + numVerts * 8 -- スキニングデータを読み飛ばし
+		end
+
+		local mainFaceCount = numFaces
+		if numLod >= 2 then
+			local lodPos = r.pos + numFaces * 12
+			if lodPos + 7 <= #raw then
+				local second = string.unpack("<I4", raw, lodPos + 4)
+				if second > 0 and second <= numFaces then
+					mainFaceCount = second
+				end
+			end
+		end
+		readFaces(numFaces, mainFaceCount)
+
+	elseif major == 6 or major == 7 then
+		-- チャンク形式: [chunkName 8byte][version u32][size u32][payload...]
+		local gotCore = false
+		local lodOffsets = nil
+		while r.pos + 15 <= #raw do
+			local chunkStart = r.pos
+			local kind = string.sub(raw, chunkStart, chunkStart + 7)
+			local chunkVersion = string.unpack("<I4", raw, chunkStart + 8)
+			local chunkSize = string.unpack("<I4", raw, chunkStart + 12)
+			local payload = chunkStart + 16
+			if kind == "COREMESH" then
+				if chunkVersion >= 2 then
+					error("version " .. verStr .. " の COREMESH v" .. tostring(chunkVersion) .. "（Draco圧縮）は未対応です")
+				end
+				r.pos = payload
+				numVerts = r.u32()
+				checkCounts()
+				readVerts(numVerts, 40)
+				numFaces = r.u32()
+				checkCounts()
+				readFaces(numFaces, numFaces)
+				gotCore = true
+			elseif string.sub(kind, 1, 4) == "LODS" then
+				r.pos = payload
+				r.u16() -- lodType
+				r.u8()  -- numHighQualityLODs
+				local numLod = r.u32()
+				lodOffsets = {}
+				for i = 1, numLod do
+					lodOffsets[i] = r.u32()
+				end
+			end
+			r.pos = payload + chunkSize
+		end
+		if not gotCore then
+			error("COREMESH チャンクが見つかりません（version " .. verStr .. "）")
+		end
+		if lodOffsets and #lodOffsets >= 2 and lodOffsets[2] > 0 and lodOffsets[2] < #data.tris then
+			for i = #data.tris, lodOffsets[2] + 1, -1 do
+				data.tris[i] = nil
+			end
+		end
+
+	else
+		error("未対応の FileMesh バージョン: " .. verStr)
+	end
+
+	if #data.tris == 0 then
+		error("三角形が0個でした（version " .. verStr .. "）")
+	end
+	data.mainFaces = #data.tris
+	return data
 end
 
-local function buildEditableMesh(data)
+-- ===== EditableMesh 化 =====
+
+local function buildEditableMesh(data, scale)
 	local ok, mesh = pcall(function() return AssetService:CreateEditableMesh() end)
 	if not ok or not mesh then
 		error("EditableMesh を作れません（この体験で Mesh/Image API が有効でない可能性があります）: " .. tostring(mesh))
 	end
 
+	local flipZ = CONFIG.FlipZ and -1 or 1
 	local minV = Vector3.new(math.huge, math.huge, math.huge)
 	local maxV = Vector3.new(-math.huge, -math.huge, -math.huge)
 	local positions = table.create(#data.v)
 	for i, p in ipairs(data.v) do
-		local pos = Vector3.new(p[1], p[2], CONFIG.FlipZ and -p[3] or p[3]) * CONFIG.Scale
+		local pos = Vector3.new(p[1], p[2], p[3] * flipZ) * scale
 		positions[i] = pos
 		minV = minV:Min(pos)
 		maxV = maxV:Max(pos)
@@ -143,33 +377,51 @@ local function buildEditableMesh(data)
 	local normalIds, uvIds = {}, {}
 	local function getNormalId(i)
 		local id = normalIds[i]
-		if not id then
-			local n = data.vn[i]
-			local vec = Vector3.new(n[1], n[2], CONFIG.FlipZ and -n[3] or n[3])
-			id = mesh:AddNormal(vec.Unit)
-			normalIds[i] = id
+		if id ~= nil then
+			if id == false then return nil end
+			return id
 		end
+		local n = data.vn[i]
+		if not n then
+			normalIds[i] = false
+			return nil
+		end
+		local vec = Vector3.new(n[1], n[2], n[3] * flipZ)
+		if vec.Magnitude < 1e-6 then
+			normalIds[i] = false
+			return nil
+		end
+		id = mesh:AddNormal(vec.Unit)
+		normalIds[i] = id
 		return id
 	end
 	local function getUvId(i)
 		local id = uvIds[i]
-		if not id then
-			local t = data.vt[i]
-			-- OBJ の V は下向き基準なので反転
-			id = mesh:AddUV(Vector2.new(t[1], 1 - t[2]))
-			uvIds[i] = id
-		end
+		if id ~= nil then return id end
+		local t = data.vt[i] or { 0, 0 }
+		local v = CONFIG.FlipV and (1 - t[2]) or t[2]
+		id = mesh:AddUV(Vector2.new(t[1], v))
+		uvIds[i] = id
 		return id
 	end
 
 	for _, tri in ipairs(data.tris) do
-		local a, b, c = tri[1], tri[2], tri[3]
-		local fid = mesh:AddTriangle(vertexIds[a.v], vertexIds[b.v], vertexIds[c.v])
-		if a.t and b.t and c.t then
-			mesh:SetFaceUVs(fid, { getUvId(a.t), getUvId(b.t), getUvId(c.t) })
+		local c1, c2, c3 = tri[1], tri[2], tri[3]
+		if CONFIG.FlipWinding then
+			c2, c3 = c3, c2
 		end
-		if a.n and b.n and c.n then
-			mesh:SetFaceNormals(fid, { getNormalId(a.n), getNormalId(b.n), getNormalId(c.n) })
+		local v1, v2, v3 = vertexIds[c1.v], vertexIds[c2.v], vertexIds[c3.v]
+		if v1 and v2 and v3 then
+			local fid = mesh:AddTriangle(v1, v2, v3)
+			if c1.t and c2.t and c3.t then
+				mesh:SetFaceUVs(fid, { getUvId(c1.t), getUvId(c2.t), getUvId(c3.t) })
+			end
+			if c1.n and c2.n and c3.n then
+				local n1, n2, n3 = getNormalId(c1.n), getNormalId(c2.n), getNormalId(c3.n)
+				if n1 and n2 and n3 then
+					mesh:SetFaceNormals(fid, { n1, n2, n3 })
+				end
+			end
 		end
 	end
 
@@ -182,7 +434,6 @@ local function makeMeshPart(mesh)
 		error("Content.fromObject が使えません: " .. tostring(content))
 	end
 
-	-- 1) 通常の方法
 	local ok, res = pcall(function()
 		return AssetService:CreateMeshPartAsync(content, {
 			CollisionFidelity = Enum.CollisionFidelity.Default,
@@ -193,7 +444,6 @@ local function makeMeshPart(mesh)
 		return res
 	end
 
-	-- 2) 予備: MeshPart.MeshContent に直接入れる
 	local ok2, res2 = pcall(function()
 		local mp = Instance.new("MeshPart")
 		mp.MeshContent = content
@@ -206,7 +456,7 @@ local function makeMeshPart(mesh)
 	error("MeshPart を作成できませんでした: " .. tostring(res) .. " / " .. tostring(res2))
 end
 
-local function resolveCFrame()
+local function resolveBaseCFrame()
 	if CONFIG.Position then
 		return CFrame.new(CONFIG.Position)
 	end
@@ -218,33 +468,77 @@ local function resolveCFrame()
 	return CFrame.new(0, 5, 0)
 end
 
+local function layoutOffset(index, total)
+	local layout = CONFIG.Layout or "row"
+	if layout == "stack" then
+		local y = ((total + 1) / 2 - index) * CONFIG.Spacing
+		return CFrame.new(0, y, 0)
+	elseif layout == "circle" then
+		local radius = math.max(CONFIG.Spacing * total / (2 * math.pi), 1)
+		local angle = (index - 1) / total * math.pi * 2
+		return CFrame.new(math.sin(angle) * radius, 0, math.cos(angle) * radius)
+	end
+	-- "row"（横一列・中央揃え）
+	local x = (index - (total + 1) / 2) * CONFIG.Spacing
+	return CFrame.new(x, 0, 0)
+end
+
 local function main()
+	-- Urls を正規化
+	local entries = {}
+	for _, item in ipairs(CONFIG.Urls or {}) do
+		if type(item) == "table" then
+			entries[#entries + 1] = { Url = item.Url or item[1], Scale = item.Scale }
+		elseif type(item) == "string" and item ~= "" then
+			entries[#entries + 1] = { Url = item }
+		end
+		if #entries >= (CONFIG.MaxMeshes or 5) then
+			break
+		end
+	end
+	if #entries == 0 then
+		error("CONFIG.Urls に .mesh の URL を 1 つ以上入れてください")
+	end
+
 	if CONFIG.RemoveOld then
+		local esc = string.gsub(CONFIG.Name, "([^%w])", "%%%1")
+		local pattern = "^" .. esc .. "_%d+$"
 		for _, inst in ipairs(workspace:GetChildren()) do
-			if inst.Name == CONFIG.Name then
+			if inst.Name == CONFIG.Name or string.match(inst.Name, pattern) then
 				inst:Destroy()
 			end
 		end
 	end
 
-	print("[GitHubMesh] ダウンロード中...")
-	local text = fetchText(CONFIG.Url)
-	local data = parseOBJ(text)
-	print(string.format("[GitHubMesh] v=%d vt=%d vn=%d tris=%d", #data.v, #data.vt, #data.vn, #data.tris))
-	if #data.tris == 0 then
-		error("三角形が0個でした（OBJ 形式か確認してください）")
+	local baseCFrame = resolveBaseCFrame()
+	local placed = 0
+
+	for i, item in ipairs(entries) do
+		local okOne, err = pcall(function()
+			print(string.format("[GitHubMesh] %d/%d ダウンロード中: %s", i, #entries, item.Url))
+			local raw = fetchBinary(item.Url)
+			local data = parseFileMesh(raw)
+			print(string.format("[GitHubMesh] %d/%d version=%s v=%d faces=%d (main=%d)",
+				i, #entries, data.version, #data.v, #data.tris + 0, data.mainFaces))
+
+			local mesh = buildEditableMesh(data, item.Scale or CONFIG.Scale)
+			local part = makeMeshPart(mesh)
+			part.Name = CONFIG.Name .. "_" .. i
+			part.Anchored = CONFIG.Anchored
+			part.CanCollide = CONFIG.CanCollide
+			part.CanQuery = false
+			part.CanTouch = false
+			part.CFrame = baseCFrame * layoutOffset(i, #entries)
+			part.Parent = workspace
+			placed = placed + 1
+			print(string.format("[GitHubMesh] %d/%d 完了 %s Size=%s", i, #entries, part.Name, tostring(part.Size)))
+		end)
+		if not okOne then
+			warn(string.format("[GitHubMesh] %d/%d 失敗（%s）: %s", i, #entries, tostring(item.Url), tostring(err)))
+		end
 	end
 
-	local mesh = buildEditableMesh(data)
-	local part = makeMeshPart(mesh)
-	part.Name = CONFIG.Name
-	part.Anchored = CONFIG.Anchored
-	part.CanCollide = CONFIG.CanCollide
-	part.CanQuery = false
-	part.CanTouch = false
-	part.CFrame = resolveCFrame()
-	part.Parent = workspace
-	print("[GitHubMesh] 完了 Size =", part.Size, "CFrame =", part.CFrame)
+	print(string.format("[GitHubMesh] 完了: %d/%d 個を配置しました", placed, #entries))
 end
 
 local ok, err = pcall(main)
