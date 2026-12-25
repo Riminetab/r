@@ -3,7 +3,7 @@
 
 local CONFIG = {
 	-- raw URL / GitHub の blob URL / GitHub API の contents URL のどれでもOK
-	Url = "https://raw.githubusercontent.com/OWNER/REPO/main/mesh.obj",
+	Url = "https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/torso.mesh",
 	Scale = 1,
 	Center = true,          -- バウンディングボックス中心を原点に合わせる
 	FlipZ = true,           -- OBJ(右手系) → Roblox。向きが裏なら false
