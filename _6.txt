@@ -6,11 +6,11 @@ local CONFIG = {
 	-- 読み込む .mesh ファイル（最大5個）。raw URL / GitHub の blob URL / GitHub API の contents URL のどれでもOK
 	-- 要素は URL 文字列、または { Url = "...", Scale = 2 } の表でもOK
 	Urls = {
-		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh1.mesh",
-		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh2.mesh",
-		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh3.mesh",
-		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh4.mesh",
-		"https://raw.githubusercontent.com/OWNER/REPO/main/mesh5.mesh",
+		"https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/leftarm.mesh",
+		"https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/leftleg.mesh",
+		"https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/rightarm.mesh",
+		"https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/rightleg.mesh",
+		"https://raw.githubusercontent.com/Riminetab/r/refs/heads/main/torso.mesh",
 	},
 	MaxMeshes = 5,
 
